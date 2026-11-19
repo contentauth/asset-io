@@ -129,6 +129,11 @@ Handler code is async but performs no I/O itself; it never constructs or drives 
 `Task`. Blocking, Tokio and caller-driven clients all run the same parser, and the
 blocking `parse` is provided.
 
+For CPU-only loops that can run beyond a small batch, call `io.yield_now().await`
+between bounded batches. This produces `Progress::Yield` without fake reads;
+blocking and Tokio drivers already handle it. Synchronous dependency calls must
+operate only on prefetched, bounded memory, not on the original asset stream.
+
 Attach container-private state with `StructureBuilder::attach`. Hooks read it
 with `container_api::attachment::<T>(&structure)`; `handler(&structure)` and
 `item_info(&item)` give the retained handler and an item's descriptive fields.
@@ -229,6 +234,10 @@ inserts, and damaged input never panics. Give `Conformance::c2pa` a store from
 `plan::validate` checks a plan without I/O.
 
 A handler's own tests then cover only what is particular to its format.
+For a binding whose mutable bytes differ from both data-hash exclusions and
+store segments, configure `Conformance::patch_exclusions` with its exact ranges.
+ZIP uses this for the manifest's local record and central-directory CRC, and
+separately verifies that every collection-hashed byte stays unchanged.
 `testing::rewrite(handler, bytes, &updates)` writes a sample every way the
 conformance checks do and returns the output and its structure, and
 `testing::c2pa_store`, `c2pa_store_of_len` and `jumbf` build test data.

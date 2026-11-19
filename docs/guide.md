@@ -203,7 +203,57 @@ let boxes = asset.c2pa_boxes()?;
 `c2pa_data_hash_exclusions(item)` returns the ranges a `c2pa.hash.data` excludes,
 checked, sorted and merged. The default excludes the whole segments carrying the
 store (JPEG APP11, PNG `caBX` with its CRC). RIFF keeps alignment padding hashed;
-SVG excludes only the base64 text. ISO BMFF and PDF return `UnsupportedFeature`.
+SVG excludes only the base64 text. ISO BMFF, PDF and ZIP return `UnsupportedFeature`.
+
+### ZIP collection hashes
+
+The `zip` feature supports single-disk ZIP32/ZIP64 archives and their ZIP-based
+formats. It reads framing only: ordinary compressed/encrypted members are never
+decoded, and their local headers, content and data descriptors copy through
+byte-for-byte. The C2PA entry is stored, unencrypted, with flags zero at
+`META-INF/content_credential.c2pa`.
+
+ZIP requires a collection data hash, not a data or box hash:
+
+```rust,ignore
+use asset_io::containers::zip;
+
+// These accessors also work on the output of write_plan(), before writing.
+for (path, range) in zip::entry_ranges(&structure)? {
+    // Hash the entire range; URL-encode `path` as needed for the collection URI.
+    // Directory entries are included; the manifest entry is excluded.
+}
+for range in zip::central_directory_ranges(&structure)? {
+    // Feed each range, in order, to one central-directory hash.
+}
+```
+
+The central-directory ranges include all central headers, the end records
+(including ZIP64 when present), and the archive comment. Only the manifest's
+central-directory CRC is skipped. Write a zero-filled manifest of the final
+length, compute these hashes, then fill it with `patch_exact`. Both manifest
+CRCs are repaired; collection-hashed bytes stay unchanged.
+
+Duplicate/unsafe paths, overlapping entries and inconsistent headers are errors.
+Split archives, encrypted/signed central directories and legacy non-UTF-8
+filenames are unsupported. Unicode filenames must set the ZIP UTF-8 flag.
+No decompression dependencies are needed.
+
+The optional, exact-pinned `zip` crate supplies incremental central-directory
+parsing, local/central header validation, and new manifest framing. asset-io
+prefetches bounded metadata into memory before each synchronous crate call;
+the crate never accesses the source stream. Separate local/directory windows
+avoid repeated seeks for small members. Write plans borrow the manifest and
+copy unchanged compressed/encrypted members without buffering their contents.
+ZIP-specific offset relocation and end-record bookkeeping remain in asset-io.
+`crc32fast` (also used by `zip`) repairs CRCs when patching a placeholder.
+ZIP64 extensible end metadata is limited to 65,535 bytes.
+
+**OPC prerequisite:** automatic `[Content_Types].xml` editing is not implemented.
+Before embedding in Office/OpenXPS packages, the caller must declare
+`application/c2pa` for `/META-INF/content_credential.c2pa`, or the `c2pa`
+extension, before computing the collection hash. The handler preserves that
+entry unchanged. Apply native EPUB/Office signatures before embedding C2PA.
 
 ### Placeholders and patching
 
@@ -306,6 +356,14 @@ rather than copy. The `memory-mapped` feature adds `MappedFile`. Mapping is
 untrusted parties can write.
 
 ## Async and custom I/O
+
+Caller-driven `Task::resume()` loops must handle `Progress::Yield` as well as
+`Read` and `Done`. `Yield` requests no bytes: schedule another resume, yielding
+to the executor when applicable. Blocking and built-in Tokio drivers handle
+this automatically. ZIP uses it between batches of 64 metadata entries and
+64 KiB of manifest CRC work, including when reads are already cached.
+This is cooperative scheduling, not a hard wall-clock deadline: allocations
+and final structure/plan assembly still run synchronously.
 
 ### Tokio
 

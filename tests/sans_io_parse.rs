@@ -46,6 +46,7 @@ fn drive<T>(mut task: Task<'_, T>, source: &[u8]) -> (Result<T>, usize) {
                 buf.extend_from_slice(&source[from..to]);
             }
             Ok(Progress::Done(s)) => return (Ok(s), requests),
+            Ok(Progress::Yield) => {}
             Ok(_) => unreachable!("a progress this driver does not know"),
             Err(e) => return (Err(e), requests),
         }

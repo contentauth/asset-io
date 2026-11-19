@@ -96,6 +96,7 @@ Each feature enables one built-in handler that reads and updates metadata.
 | `tiff` | TIFF, BigTIFF, DNG; ARW and NEF read-only | Data | [Append-only IFD updates](https://github.com/contentauth/asset-io/blob/main/src/containers/tiff/README.md) |
 | `gif` | GIF | Box | [Application extensions](https://github.com/contentauth/asset-io/blob/main/src/containers/gif/mod.rs) |
 | `id3` | MP3, FLAC | Data | [Leading ID3v2.3/2.4 tag](https://github.com/contentauth/asset-io/blob/main/src/containers/id3/mod.rs) |
+| `zip` | ZIP, EPUB, Office, OpenDocument, OpenXPS | Collection | [Stored manifest and collection-hash ranges](docs/guide.md#zip-collection-hashes); optional `zip` crate, no codecs |
 | `svg` | SVG | Data | Splices metadata without re-serializing |
 | `pdf` | PDF 1.0–2.0 | — | [Incremental updates](https://github.com/contentauth/asset-io/blob/main/src/containers/pdf/README.md) |
 | `c2pa` | C2PA sidecars (`.c2pa`) | — | [Whole-file manifest store](https://github.com/contentauth/asset-io/blob/main/src/containers/c2pa/README.md) |

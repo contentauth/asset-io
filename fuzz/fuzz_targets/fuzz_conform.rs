@@ -31,8 +31,13 @@ fuzz_target!(|data: &[u8]| {
             Err(_) => return,
         },
     };
-    Conformance::new(container_api::handler(&structure).clone())
+    let mut checks = Conformance::new(container_api::handler(&structure).clone())
         .c2pa(Some(asset_io::testing::c2pa_store_of_len(200)))
-        .mutations(false)
-        .check_if_parses("fuzz input", data);
+        .mutations(false);
+    if structure.container_id() == asset_io::containers::zip::ID {
+        checks = checks
+            .xmp(None)
+            .patch_exclusions(asset_io::containers::zip::manifest_mutable_ranges);
+    }
+    checks.check_if_parses("fuzz input", data);
 });

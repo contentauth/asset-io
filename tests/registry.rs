@@ -55,6 +55,9 @@ fn builtin_registry_contains_exactly_the_enabled_families() {
         ("gif", cfg!(feature = "gif"), "gif"),
         ("mp3", cfg!(feature = "id3"), "id3"),
         ("flac", cfg!(feature = "id3"), "id3"),
+        ("zip", cfg!(feature = "zip"), "zip"),
+        ("epub", cfg!(feature = "zip"), "zip"),
+        ("docx", cfg!(feature = "zip"), "zip"),
     ];
     for (extension, enabled, id) in families {
         assert_eq!(

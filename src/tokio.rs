@@ -54,6 +54,19 @@ where
     let mut at = None;
     loop {
         match task.resume()? {
+            Progress::Yield => {
+                let mut yielded = false;
+                std::future::poll_fn(|cx| {
+                    if yielded {
+                        std::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                })
+                .await;
+            }
             Progress::Read(mut req) => {
                 if at != Some(req.offset()) {
                     src.seek(SeekFrom::Start(req.offset())).await?;

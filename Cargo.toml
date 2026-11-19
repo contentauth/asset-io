@@ -38,6 +38,9 @@ thiserror = "1.0"
 md5 = { version = "0.7", optional = true }
 memchr = { version = "2", optional = true }
 quick-xml = { version = "0.41", optional = true, default-features = false }
+# ZipIterable is an unstable API: keep its version pinned.
+zip = { version = "=9.6.1", optional = true, default-features = false }
+crc32fast = { version = "1", optional = true }
 # Optional decoders and I/O.
 flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
 brotli-decompressor = { version = "5", optional = true, default-features = false, features = ["std"] }
@@ -64,7 +67,8 @@ tiff = []
 c2pa = []
 gif = []
 id3 = []
-all-formats = ["jpeg", "png", "bmff", "riff", "svg", "pdf", "tiff", "c2pa", "gif", "id3"]
+zip = ["dep:zip", "dep:crc32fast"]
+all-formats = ["jpeg", "png", "bmff", "riff", "svg", "pdf", "tiff", "c2pa", "gif", "id3", "zip"]
 # Transfer-encoding decoders: zlib, raw deflate and gzip; Brotli.
 flate = ["dep:flate2"]
 brotli = ["dep:brotli-decompressor"]
@@ -90,6 +94,11 @@ required-features = ["all-formats"]
 name = "pdf"
 harness = false
 required-features = ["pdf"]
+
+[[bench]]
+name = "zip"
+harness = false
+required-features = ["zip"]
 
 [profile.bench]
 inherits = "release"
