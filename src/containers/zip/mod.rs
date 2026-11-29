@@ -273,10 +273,6 @@ fn invalid(message: &str) -> Error {
     Error::InvalidFormat(format!("ZIP: {message}"))
 }
 
-fn zip_error(error: ::zip::result::ZipError) -> Error {
-    Error::InvalidFormat(format!("ZIP: {error}"))
-}
-
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
 }

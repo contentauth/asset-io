@@ -4,16 +4,11 @@
 // or the MIT license (http://opensource.org/licenses/MIT),
 // at your option.
 
-use std::{
-    io::{self, Seek, SeekFrom, Write},
-    sync::Arc,
-};
-
-use ::zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+use std::sync::Arc;
 
 use super::{
-    directory, invalid, u16_at, u32_at, zip_error, Directory, Entry, CENTRAL, END, END64, LOCAL,
-    LOCATOR, MANIFEST_PATH,
+    directory, invalid, u16_at, u32_at, Directory, Entry, CENTRAL, END, END64, LOCAL, LOCATOR,
+    MANIFEST_PATH,
 };
 use crate::{
     container_api::{
@@ -22,124 +17,53 @@ use crate::{
     ByteRange, Error, ItemKind, Name, Result, Role, SegmentId, SegmentKind, Structure, Updates,
 };
 
-// ZipWriter sees a seekable output but only framing is retained. The borrowed
-// manifest becomes a Put step; opaque source members become Copy steps.
-struct Framing {
-    base: u64,
-    pos: u64,
-    len: u64,
-    data_start: u64,
-    data_end: u64,
-    head: Vec<u8>,
-    tail: Vec<u8>,
-}
-
-impl Write for Framing {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let end = self
-            .pos
-            .checked_add(bytes.len() as u64)
-            .ok_or_else(|| io::Error::other("ZIP framing offset overflow"))?;
-        if self.pos >= self.data_start && end <= self.data_end {
-            self.pos = end;
-            self.len = self.len.max(end);
-            return Ok(bytes.len());
-        }
-        let (base, out) = if self.pos < self.data_start && end <= self.data_start {
-            (self.base, &mut self.head)
-        } else if self.pos >= self.data_end {
-            (self.data_end, &mut self.tail)
-        } else {
-            return Err(io::Error::other("ZIP writer crossed a framing boundary"));
-        };
-        let start = usize::try_from(
-            self.pos
-                .checked_sub(base)
-                .ok_or_else(|| io::Error::other("ZIP framing seek before start"))?,
-        )
-        .map_err(|_| io::Error::other("ZIP framing offset too large"))?;
-        let end = start
-            .checked_add(bytes.len())
-            .filter(|&n| n <= 256 * 1024)
-            .ok_or_else(|| io::Error::other("ZIP framing exceeds bound"))?;
-        out.resize(out.len().max(end), 0);
-        out[start..end].copy_from_slice(bytes);
-        self.pos += bytes.len() as u64;
-        self.len = self.len.max(self.pos);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Seek for Framing {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let pos = match from {
-            SeekFrom::Start(n) => i128::from(n),
-            SeekFrom::Current(n) => i128::from(self.pos) + i128::from(n),
-            SeekFrom::End(n) => i128::from(self.len) + i128::from(n),
-        };
-        self.pos = u64::try_from(pos).map_err(|_| io::Error::other("ZIP framing seek overflow"))?;
-        Ok(self.pos)
-    }
-}
-
 async fn manifest<'a>(
     b: &mut PlanBuilder<'_, 'a>,
     io: &Io,
     data: &'a [u8],
 ) -> Result<(Entry, Vec<u8>)> {
     let start = b.len();
-    let data_start = start
-        .checked_add(30 + MANIFEST_PATH.len() as u64)
-        .ok_or_else(|| invalid("manifest offset overflow"))?;
-    let data_end = data_start
-        .checked_add(data.len() as u64)
-        .ok_or_else(|| invalid("manifest size overflow"))?;
-    let mut writer = ZipWriter::new(Framing {
-        base: start,
-        pos: start,
-        len: start,
-        data_start,
-        data_end,
-        head: Vec::new(),
-        tail: Vec::new(),
-    });
-    writer
-        .start_file(
-            MANIFEST_PATH,
-            SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
-        )
-        .map_err(zip_error)?;
+    let mut crc = crc32fast::Hasher::new();
     for chunk in data.chunks(64 * 1024) {
-        writer.write_all(chunk)?;
+        crc.update(chunk);
         io.yield_now().await;
     }
-    let frame = writer.finish().map_err(zip_error)?;
-    if frame.head.len() != 30 + MANIFEST_PATH.len()
-        || frame.tail.len() < 46
-        || u32_at(&frame.head, 0) != LOCAL
-        || u16_at(&frame.head, 6) != 0
-        || u32_at(&frame.tail, 0) != CENTRAL
-    {
-        return Err(invalid("unexpected ZIP writer manifest framing"));
+    let crc = crc.finalize();
+    // MAX_SEGMENT_SIZE keeps the stored manifest below the ZIP64 size threshold.
+    let size = u32::try_from(data.len()).map_err(|_| invalid("manifest size overflow"))?;
+    let offset64 = start >= u32::MAX as u64;
+    let name = MANIFEST_PATH.as_bytes();
+    // Shared fields from version-needed through name length; DOS date 1980-01-01.
+    let fields = |version: u16| {
+        let mut h = Vec::with_capacity(46 + name.len() + 12);
+        h.extend_from_slice(&version.to_le_bytes());
+        h.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0x21, 0]);
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.extend_from_slice(&size.to_le_bytes());
+        h.extend_from_slice(&size.to_le_bytes());
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h
+    };
+    let mut head = LOCAL.to_le_bytes().to_vec();
+    head.extend(fields(20));
+    head.extend_from_slice(&[0, 0]);
+    head.extend_from_slice(name);
+    let mut central = CENTRAL.to_le_bytes().to_vec();
+    let version: u16 = if offset64 { 45 } else { 20 };
+    central.extend_from_slice(&version.to_le_bytes());
+    central.extend(fields(version));
+    central.extend_from_slice(&(if offset64 { 12u16 } else { 0 }).to_le_bytes());
+    central.extend_from_slice(&[0; 10]);
+    central.extend_from_slice(&(if offset64 { u32::MAX } else { start as u32 }).to_le_bytes());
+    central.extend_from_slice(name);
+    if offset64 {
+        central.extend_from_slice(&[1, 0, 8, 0]);
+        central.extend_from_slice(&start.to_le_bytes());
     }
-    let len = 46
-        + u16_at(&frame.tail, 28) as usize
-        + u16_at(&frame.tail, 30) as usize
-        + u16_at(&frame.tail, 32) as usize;
-    if len > frame.tail.len() {
-        return Err(invalid("truncated ZIP writer central header"));
-    }
-    let central = frame.tail[..len].to_vec();
-    let offset64 = u32_at(&central, 42) == u32::MAX;
-    let crc = u32_at(&frame.head, 14);
     let id = b.put_segment(
         SegmentKind::Metadata,
         Name::Id(LOCAL as u64),
-        frame.head,
+        head,
         data,
         &[][..],
     )?;

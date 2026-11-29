@@ -6,19 +6,13 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::{self, Read, Seek, SeekFrom},
     mem::size_of,
     sync::Arc,
 };
 
-use ::zip::{
-    read::{ArchiveOffset, Config, HasZipMetadata},
-    unstable::read::ZipIterable,
-};
-
 use super::{
-    invalid, u16_at, u32_at, u64_at, zip_error, Directory, Entry, CENTRAL, DESCRIPTOR, END, END64,
-    LOCAL, LOCATOR, MANIFEST_PATH,
+    invalid, u16_at, u32_at, u64_at, Directory, Entry, CENTRAL, DESCRIPTOR, END, END64, LOCAL,
+    LOCATOR, MANIFEST_PATH,
 };
 use crate::{
     container_api::{
@@ -27,59 +21,12 @@ use crate::{
     ByteRange, Error, Name, Result, SegmentId, SegmentKind, Structure,
 };
 
-// Only these prefetched windows are visible to the synchronous ZIP library.
-// Missing bytes are an error, never a request to block or replay the parser.
-#[derive(Clone)]
-struct Windows {
-    len: u64,
-    pos: u64,
-    ranges: Vec<(u64, Arc<Vec<u8>>)>,
-}
-
-impl Read for Windows {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if buf.is_empty() || self.pos == self.len {
-            return Ok(0);
-        }
-        let (at, bytes) = self
-            .ranges
-            .iter()
-            .rev()
-            .find(|(at, bytes)| self.pos >= *at && self.pos - *at < bytes.len() as u64)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "ZIP read outside prefetched metadata",
-                )
-            })?;
-        let from = (self.pos - at) as usize;
-        let n = buf.len().min(bytes.len() - from);
-        buf[..n].copy_from_slice(&bytes[from..from + n]);
-        self.pos += n as u64;
-        Ok(n)
-    }
-}
-
-impl Seek for Windows {
-    fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
-        let pos = match from {
-            SeekFrom::Start(n) => i128::from(n),
-            SeekFrom::End(n) => i128::from(self.len) + i128::from(n),
-            SeekFrom::Current(n) => i128::from(self.pos) + i128::from(n),
-        };
-        self.pos = u64::try_from(pos)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "ZIP seek overflow"))?;
-        Ok(self.pos)
-    }
-}
-
 struct End {
     at: u64,
     start: u64,
     size: u64,
     count: u64,
     end64: Option<u64>,
-    windows: Windows,
 }
 
 pub(super) fn checked_end(at: u64, len: u64, bound: u64) -> Result<u64> {
@@ -88,16 +35,15 @@ pub(super) fn checked_end(at: u64, len: u64, bound: u64) -> Result<u64> {
         .ok_or_else(|| invalid("record extends beyond its containing region"))
 }
 
-// Locate and bound the metadata needed to initialize ZipIterable. The crate
-// independently parses these records with a known archive offset (no recovery
-// scans through member data or unbounded ZIP64 extensible sectors).
+// Locate and bound the end records. The archive offset is fixed at zero: no
+// recovery scans through member data or unbounded ZIP64 extensible sectors.
 async fn end_record(io: &mut Io) -> Result<End> {
     if io.len() < 22 {
         return Err(invalid("missing end of central directory"));
     }
     let tail_len = io.len().min(22 + u16::MAX as u64) as usize;
     let tail_at = io.len() - tail_len as u64;
-    let tail: Arc<Vec<u8>> = io.read_vec(tail_at, tail_len).await?.into();
+    let tail = io.read_vec(tail_at, tail_len).await?;
     let pos = (0..=tail_len - 22)
         .rev()
         .find(|&at| {
@@ -117,11 +63,6 @@ async fn end_record(io: &mut Io) -> Result<End> {
         size: u32_at(h, 12) as u64,
         count: u16_at(h, 10) as u64,
         end64: None,
-        windows: Windows {
-            len: io.len(),
-            pos: 0,
-            ranges: vec![(tail_at, tail)],
-        },
     };
     let mut locator = [0; 20];
     if end.at >= 20 {
@@ -167,9 +108,6 @@ async fn end_record(io: &mut Io) -> Result<End> {
         end.size = size;
         end.start = start;
         end.end64 = Some(at);
-        end.windows
-            .ranges
-            .push((at, io.read_vec(at, length as usize + 20).await?.into()));
     } else if end.count == u16::MAX as u64
         || end.size == u32::MAX as u64
         || end.start == u32::MAX as u64
@@ -191,61 +129,67 @@ async fn end_record(io: &mut Io) -> Result<End> {
     if end.count > end.size / 46 {
         return Err(invalid("entry count exceeds directory size"));
     }
-    if end.count != 0 {
-        end.windows
-            .ranges
-            .push((end.start, io.read_vec(end.start, 4).await?.into()));
-    }
     Ok(end)
 }
 
-// Locate only the offset slot needed by write plans. Values, encodings and
-// local/central consistency are parsed and validated by zip, not by this helper.
-fn offset_slot(extra: &[u8], fixed: &[u8]) -> Result<Option<usize>> {
-    let mut at = 0;
+struct Extras<'a> {
+    uncompressed: u64,
+    compressed: u64,
+    // Value and position of a ZIP64 local-header offset, if present.
+    offset: Option<(u64, Option<usize>)>,
+    unicode_path: Option<&'a [u8]>,
+}
+
+// Parse the extra fields used for validation. ZIP64 values appear, in order,
+// only for fixed fields holding 0xFFFFFFFF; trailing ZIP64 bytes are ignored.
+fn parse_extras(
+    extra: &[u8],
+    uncompressed: u32,
+    compressed: u32,
+    offset: Option<u32>,
+) -> Result<Extras<'_>> {
     let mut zip64 = None;
+    let mut unicode_path = None;
+    let mut at = 0;
     while at < extra.len() {
         if extra.len() - at < 4 {
             return Err(invalid("truncated extra field"));
         }
-        let len = u16_at(extra, at + 2) as usize;
-        let end = at + 4 + len;
+        let end = at + 4 + u16_at(extra, at + 2) as usize;
         if end > extra.len() {
             return Err(invalid("truncated extra-field payload"));
         }
-        if u16_at(extra, at) == 1 {
-            if zip64.is_some() {
-                return Err(invalid("duplicate ZIP64 extra field"));
-            }
-            zip64 = Some((at + 4, end));
+        let duplicate = match u16_at(extra, at) {
+            1 => zip64.replace((at + 4, end)).is_some(),
+            0x7075 => unicode_path.replace(&extra[at + 4..end]).is_some(),
+            _ => false,
+        };
+        if duplicate {
+            return Err(invalid("duplicate ZIP64 or Unicode path extra field"));
         }
         at = end;
     }
-    if u32_at(fixed, 42) != u32::MAX {
-        return Ok(None);
-    }
-    let (at, end) = zip64.ok_or_else(|| invalid("missing ZIP64 offset"))?;
-    let sizes =
-        usize::from(u32_at(fixed, 24) == u32::MAX) + usize::from(u32_at(fixed, 20) == u32::MAX);
-    let at = at + sizes * 8;
-    if at + 8 > end {
-        return Err(invalid("missing ZIP64 offset"));
-    }
-    Ok(Some(at))
+    let (mut at, end) = zip64.unwrap_or((0, 0));
+    let mut value = |fixed: u32| {
+        if fixed != u32::MAX {
+            return Ok((fixed as u64, None));
+        }
+        if end - at < 8 {
+            return Err(invalid("missing ZIP64 field"));
+        }
+        at += 8;
+        Ok((u64_at(extra, at - 8), Some(at - 8)))
+    };
+    Ok(Extras {
+        uncompressed: value(uncompressed)?.0,
+        compressed: value(compressed)?.0,
+        offset: offset.map(value).transpose()?,
+        unicode_path,
+    })
 }
 
 pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Result<Structure> {
     let end = end_record(&mut io).await?;
-    let config = Config {
-        archive_offset: ArchiveOffset::Known(0),
-    };
-    let mut validator = ZipIterable::try_new(end.windows.clone(), config)
-        .map_err(zip_error)?
-        .enforce_header_consistency(true);
-    if validator.len() as u64 != end.count {
-        return Err(invalid("inconsistent archive entry count"));
-    }
-    let validator = validator.files().map_err(zip_error)?;
     let mut entries = Vec::new();
     let mut names = BTreeSet::new();
     let mut order = BTreeMap::new();
@@ -276,31 +220,57 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
         let len = 46 + names_len + extras + u16_at(&fixed, 32) as usize;
         checked_end(at, len as u64, end.start + end.size)?;
         let central = Arc::new(io.fetch(at, len).await?[..len].to_vec());
-        let extra = &central[46 + names_len..46 + names_len + extras];
-        let slot = offset_slot(extra, &fixed)?;
-        let local = slot.map_or_else(|| u32_at(&fixed, 42) as u64, |p| u64_at(extra, p));
+        let name = &central[46..46 + names_len];
+        let cx = parse_extras(
+            &central[46 + names_len..46 + names_len + extras],
+            u32_at(&fixed, 24),
+            u32_at(&fixed, 20),
+            Some(u32_at(&fixed, 42)),
+        )?;
+        let (local, slot) = cx.offset.ok_or_else(|| invalid("missing local offset"))?;
         checked_end(local, 30, end.start)?;
         let mut h = [0; 30];
         local_io.read_at(local, &mut h).await?;
-        let header = 30 + u16_at(&h, 26) as usize + u16_at(&h, 28) as usize;
+        let local_names = u16_at(&h, 26) as usize;
+        let header = 30 + local_names + u16_at(&h, 28) as usize;
         checked_end(local, header as u64, end.start)?;
-        let local_bytes = Arc::new(local_io.fetch(local, header).await?[..header].to_vec());
-        validator.reader_mut().ranges = vec![(at, central.clone()), (local, local_bytes.clone())];
-        let entry = validator
-            .next()
-            .ok_or_else(|| invalid("missing validated entry"))?
-            .map_err(zip_error)?;
-        let path = entry.name().map_err(zip_error)?.into_owned();
+        let local_bytes = local_io.fetch(local, header).await?;
+        let lx = parse_extras(
+            &local_bytes[30 + local_names..header],
+            u32_at(&h, 22),
+            u32_at(&h, 18),
+            None,
+        )?;
         let flags = u16_at(&fixed, 8);
-        if entry.header_start() != local
-            || path.as_bytes() != &central[46..46 + names_len]
-            || path.as_bytes() != &local_bytes[30..30 + u16_at(&h, 26) as usize]
-            || !path.is_ascii() && flags & 0x800 == 0
+        let method = u16_at(&fixed, 10);
+        if u32_at(&h, 0) != LOCAL {
+            return Err(invalid("missing local file header"));
+        }
+        // Flag bits that change how member data is located or decoded.
+        let mask = if method == 6 { 0x080f } else { 0x0809 };
+        let descriptor_flag = flags & 8 != 0;
+        let matches =
+            |local: u64, central: u64| local == central || (descriptor_flag && local == 0);
+        if (u16_at(&h, 6) ^ flags) & mask != 0
+            || u16_at(&h, 8) != method
+            || !matches(u32_at(&h, 14) as u64, u32_at(&fixed, 16) as u64)
+            || !matches(lx.compressed, cx.compressed)
+            || !matches(lx.uncompressed, cx.uncompressed)
+        {
+            return Err(invalid("local and central headers disagree"));
+        }
+        if &local_bytes[30..30 + local_names] != name
+            || lx.unicode_path != cx.unicode_path
+            || cx.unicode_path.is_some_and(|u| u.get(5..) != Some(name))
+            || !name.is_ascii() && flags & 0x800 == 0
         {
             return Err(Error::UnsupportedFeature(
                 "ZIP path encoding or Unicode override",
             ));
         }
+        let path = std::str::from_utf8(name)
+            .map_err(|_| invalid("entry path is not UTF-8"))?
+            .to_owned();
         if path.is_empty()
             || path.starts_with('/')
             || path.contains(['\\', '\0', ':'])
@@ -321,13 +291,10 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
         if !names.insert(path.clone()) {
             return Err(invalid("duplicate entry path"));
         }
-        let data = entry.get_metadata();
         if flags & 0x2000 != 0 {
             return Err(Error::UnsupportedFeature("ZIP masked local headers"));
         }
-        let compressed = data.compressed_size;
-        let uncompressed = data.uncompressed_size;
-        let method = u16_at(&fixed, 10);
+        let (compressed, uncompressed) = (cx.compressed, cx.uncompressed);
         if method == 0 && flags & 1 == 0 && compressed != uncompressed {
             return Err(invalid("stored member sizes disagree"));
         }
@@ -345,7 +312,7 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
             offset64: slot.is_some(),
             compressed,
             uncompressed,
-            crc: data.crc32,
+            crc: u32_at(&fixed, 16),
             flags,
             large_sizes: u32_at(&fixed, 20) == u32::MAX || u32_at(&fixed, 24) == u32::MAX,
         };

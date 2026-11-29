@@ -239,15 +239,14 @@ Split archives, encrypted/signed central directories and legacy non-UTF-8
 filenames are unsupported. Unicode filenames must set the ZIP UTF-8 flag.
 No decompression dependencies are needed.
 
-The optional, exact-pinned `zip` crate supplies incremental central-directory
-parsing, local/central header validation, and new manifest framing. asset-io
-prefetches bounded metadata into memory before each synchronous crate call;
-the crate never accesses the source stream. Separate local/directory windows
-avoid repeated seeks for small members. Write plans borrow the manifest and
-copy unchanged compressed/encrypted members without buffering their contents.
-ZIP-specific offset relocation and end-record bookkeeping remain in asset-io.
-`crc32fast` (also used by `zip`) repairs CRCs when patching a placeholder.
-ZIP64 extensible end metadata is limited to 65,535 bytes.
+asset-io parses the central directory and validates each local header against
+it (name, Unicode path, method, flags, CRC and sizes) itself, and writes the
+manifest's headers directly. Separate local/directory windows avoid repeated
+seeks for small members. Write plans borrow the manifest and copy unchanged
+compressed/encrypted members without buffering their contents. `crc32fast`
+computes the manifest CRC and repairs CRCs when patching a placeholder; it is
+the feature's only dependency. ZIP64 extensible end metadata is limited to
+65,535 bytes.
 
 **OPC prerequisite:** automatic `[Content_Types].xml` editing is not implemented.
 Before embedding in Office/OpenXPS packages, the caller must declare
