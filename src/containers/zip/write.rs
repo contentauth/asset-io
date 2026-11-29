@@ -132,13 +132,16 @@ pub(super) async fn plan<'a>(
         });
     }
     let mut entries = Vec::new();
-    let mut order = std::collections::BTreeMap::new();
+    // Source local offsets, and the entry index of each source segment.
+    let mut old_locals = Vec::new();
+    let mut order = vec![usize::MAX; src.segments().len()];
     for (i, e) in d.entries.iter().enumerate() {
         if i % 64 == 0 {
             io.yield_now().await;
         }
         if data.is_some() || e.path != MANIFEST_PATH {
-            order.insert(e.local_id, entries.len());
+            order[e.local_id.index()] = entries.len();
+            old_locals.push(e.local.offset());
             entries.push(e.clone());
         }
     }
@@ -151,7 +154,8 @@ pub(super) async fn plan<'a>(
             io.yield_now().await;
         }
         let sid = SegmentId::from_index(i)?;
-        if let Some(&index) = order.get(&sid) {
+        let index = order[i];
+        if index != usize::MAX {
             let e = &mut entries[index];
             if e.path == MANIFEST_PATH {
                 if let Some(data) = data {
@@ -192,6 +196,10 @@ pub(super) async fn plan<'a>(
                 central[46..].to_vec(),
                 &[][..],
             )?;
+            e.central = ByteRange::new(at, b.len() - at)?;
+        } else if old_locals[i] == e.local.offset() {
+            let at = b.len();
+            e.central_id = b.copy_segment(e.central_id)?;
             e.central = ByteRange::new(at, b.len() - at)?;
         } else {
             copy_central(&mut b, &mut io, e).await?;

@@ -5,7 +5,8 @@
 // at your option.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{hash_map::RandomState, HashMap},
+    hash::BuildHasher,
     mem::size_of,
     sync::Arc,
 };
@@ -190,9 +191,15 @@ fn parse_extras(
 
 pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Result<Structure> {
     let end = end_record(&mut io).await?;
-    let mut entries = Vec::new();
-    let mut names = BTreeSet::new();
-    let mut order = BTreeMap::new();
+    // The count is bounded by the directory size, which lies within the input.
+    let count = end.count as usize;
+    let mut entries: Vec<Entry> = Vec::with_capacity(count);
+    // (local offset, entry index, local header length, descriptor length)
+    let mut order = Vec::with_capacity(count);
+    // Path hash to entry index; distinct paths with equal hashes go to `collided`.
+    let hasher = RandomState::new();
+    let mut names: HashMap<u64, usize> = HashMap::with_capacity(count);
+    let mut collided: Vec<(u64, usize)> = Vec::new();
     let mut memory = end.count * (size_of::<Entry>() + 96) as u64;
     let mut at = end.start;
     let mut local_io = io.fork();
@@ -219,7 +226,7 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
         let extras = u16_at(&fixed, 30) as usize;
         let len = 46 + names_len + extras + u16_at(&fixed, 32) as usize;
         checked_end(at, len as u64, end.start + end.size)?;
-        let central = Arc::new(io.fetch(at, len).await?[..len].to_vec());
+        let central = &io.fetch(at, len).await?[..len];
         let name = &central[46..46 + names_len];
         let cx = parse_extras(
             &central[46 + names_len..46 + names_len + extras],
@@ -288,8 +295,18 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
                 limit: MAX_SEGMENT_SIZE,
             });
         }
-        if !names.insert(path.clone()) {
-            return Err(invalid("duplicate entry path"));
+        let hash = hasher.hash_one(&path);
+        let same = |i: usize| entries[i].path == path;
+        match names.get(&hash) {
+            None => {
+                names.insert(hash, entries.len());
+            }
+            Some(&i) => {
+                if same(i) || collided.iter().any(|&(h, i)| h == hash && same(i)) {
+                    return Err(invalid("duplicate entry path"));
+                }
+                collided.push((hash, entries.len()));
+            }
         }
         if flags & 0x2000 != 0 {
             return Err(Error::UnsupportedFeature("ZIP masked local headers"));
@@ -318,12 +335,7 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
         };
         let descriptor = descriptor(&mut local_io, content_end, end.start, &e, &h).await?;
         e.local = ByteRange::new(local, header as u64 + compressed + descriptor as u64)?;
-        if order
-            .insert(local, (entries.len(), header as u32, descriptor))
-            .is_some()
-        {
-            return Err(invalid("overlapping local entries"));
-        }
+        order.push((local, entries.len(), header as u32, descriptor));
         entries.push(e);
         at += len as u64;
     }
@@ -332,8 +344,10 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
             "extra ZIP central-directory records",
         ));
     }
+    // Equal offsets are rejected below as overlapping local entries.
+    order.sort_unstable_by_key(|&(local, ..)| local);
     let mut b = StructureBuilder::new(handler, "application/zip", io.len());
-    for (ordinal, (local, (index, header, descriptor))) in order.into_iter().enumerate() {
+    for (ordinal, (local, index, header, descriptor)) in order.into_iter().enumerate() {
         if ordinal % 64 == 0 {
             io.yield_now().await;
         }
