@@ -1292,6 +1292,16 @@ impl StructureBuilder {
         Ok(id)
     }
 
+    /// Make room for `segments` more segments and `items` more items, when a
+    /// container knows the counts before building, as a directory-based one does.
+    /// Both are capped at [`MAX_SEGMENTS`] so a hostile count cannot reserve more.
+    pub fn reserve(&mut self, segments: usize, items: usize) {
+        self.segments
+            .reserve(segments.min(MAX_SEGMENTS.saturating_sub(self.segments.len())));
+        self.items
+            .reserve(items.min(MAX_SEGMENTS.saturating_sub(self.items.len())));
+    }
+
     /// Append a segment at the cursor from its three lengths.
     pub fn push_span(
         &mut self,
@@ -1416,6 +1426,10 @@ impl StructureBuilder {
 
     /// Declare an item whose extents are the payloads of whole segments.
     pub fn item_of_segments(&mut self, info: ItemInfo, ids: &[SegmentId]) -> Result<()> {
+        // The common single-segment item needs no temporary list.
+        if let &[id] = ids {
+            return self.item(info, &[(id, self.segment(id)?.payload())]);
+        }
         let mut extents = Vec::with_capacity(ids.len());
         for &id in ids {
             extents.push((id, self.segment(id)?.payload()));

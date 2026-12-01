@@ -224,7 +224,7 @@ pub use thumbnail::Thumbnail;
 #[cfg(feature = "exif")]
 pub use tiff::ExifInfo;
 pub use transfer::TransferEncoding;
-pub use updates::Updates;
+pub use updates::{ItemUpdate, Updates};
 pub use walk::Node;
 #[cfg(feature = "xmp")]
 pub use xmp::MiniXmp;

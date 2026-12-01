@@ -63,7 +63,7 @@ pub use crate::{
     segment::MAX_SEGMENT_SIZE,
     structure::{StructureBuilder, MAX_SEGMENTS},
     task::block_on,
-    updates::{Existing, MetadataSlot, MetadataUpdate},
+    updates::{Existing, ItemUpdate, MetadataSlot, MetadataUpdate},
 };
 
 /// The handler that parsed a structure, for author hooks and custom planning.

@@ -18,6 +18,8 @@ use std::{
     collections::HashMap,
 };
 
+use crate::item::ItemKind;
+
 /// What to do with one kind of metadata when writing an asset.
 ///
 /// By default, all metadata is kept unchanged. A handler reads it from
@@ -32,6 +34,25 @@ pub enum MetadataUpdate {
     Remove,
     /// Replace or add metadata
     Set(Vec<u8>),
+}
+
+/// A change to one item of a container, selected by kind and
+/// [`uri`](crate::Item::uri); see [`Updates::replace_item`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ItemUpdate {
+    /// Write these bytes as the item's content, adding the item if the asset has none
+    /// with that uri.
+    Replace(Vec<u8>),
+    /// Leave the item out. An asset without it is unchanged.
+    Remove,
+}
+
+#[derive(Debug)]
+struct ItemEdit {
+    kind: ItemKind,
+    uri: String,
+    update: ItemUpdate,
 }
 
 /// What to do with an item of metadata the asset already has; see
@@ -152,6 +173,9 @@ pub struct Updates {
     /// the C2PA store then.
     pub(crate) remove_all: bool,
 
+    /// Changes to items other than XMP and C2PA, in the order they were made.
+    items: Vec<ItemEdit>,
+
     /// Options a container defines for itself (see [`Updates::set_extension`]).
     extensions: Extensions,
 }
@@ -235,6 +259,58 @@ impl Updates {
         self.c2pa = MetadataUpdate::Set(store);
         self.c2pa_is_update = false;
         self
+    }
+
+    /// Replace the content of the item of `kind` whose [`uri`](crate::Item::uri) is
+    /// `uri`, or add it where the container puts such items. `data` is the item's
+    /// content as a reader sees it; the container chooses how to store it (a ZIP
+    /// writes it stored, uncompressed).
+    ///
+    /// For items that [`ItemKind::EmbeddedAsset`] describes, such as the members of a
+    /// ZIP archive. XMP and C2PA have their own methods and are rejected here. A
+    /// later change to the same item replaces an earlier one. A write that cannot
+    /// apply the change fails with [`Error::UnsupportedItem`](crate::Error::UnsupportedItem)
+    /// rather than ignoring it.
+    ///
+    /// ```
+    /// use asset_io::{ItemKind, Updates};
+    ///
+    /// let updates = Updates::new().replace_item(
+    ///     ItemKind::EmbeddedAsset,
+    ///     "META-INF/container.xml",
+    ///     b"<container/>".to_vec(),
+    /// );
+    /// assert_eq!(updates.item_updates().count(), 1);
+    /// ```
+    pub fn replace_item(self, kind: ItemKind, uri: impl Into<String>, data: Vec<u8>) -> Self {
+        self.edit_item(kind, uri.into(), ItemUpdate::Replace(data))
+    }
+
+    /// Leave out the item of `kind` whose [`uri`](crate::Item::uri) is `uri`. See
+    /// [`replace_item`](Self::replace_item).
+    pub fn remove_item(self, kind: ItemKind, uri: impl Into<String>) -> Self {
+        self.edit_item(kind, uri.into(), ItemUpdate::Remove)
+    }
+
+    fn edit_item(mut self, kind: ItemKind, uri: String, update: ItemUpdate) -> Self {
+        match self
+            .items
+            .iter_mut()
+            .find(|e| e.kind == kind && e.uri == uri)
+        {
+            Some(edit) => edit.update = update,
+            None => self.items.push(ItemEdit { kind, uri, update }),
+        }
+        self
+    }
+
+    /// The changes to items other than XMP and C2PA, in the order they were made, as
+    /// `(kind, uri, change)`. A container that supports them applies each; see
+    /// [`replace_item`](Self::replace_item).
+    pub fn item_updates(&self) -> impl Iterator<Item = (ItemKind, &str, &ItemUpdate)> + '_ {
+        self.items
+            .iter()
+            .map(|e| (e.kind, e.uri.as_str(), &e.update))
     }
 
     /// What to do with the XMP.
@@ -390,6 +466,25 @@ mod tests {
         let u = u.clear_extension::<Opt>();
         assert!(u.extension::<Opt>().is_none());
         assert_eq!(u.extension::<u32>(), Some(&7));
+    }
+
+    #[test]
+    fn a_later_item_change_replaces_an_earlier_one() {
+        let u = Updates::new()
+            .replace_item(ItemKind::EmbeddedAsset, "a", vec![1])
+            .remove_item(ItemKind::EmbeddedAsset, "b")
+            .replace_item(ItemKind::EmbeddedAsset, "a", vec![2])
+            .remove_item(ItemKind::EmbeddedAsset, "b")
+            .replace_item(ItemKind::Other, "a", vec![3]);
+        let all: Vec<_> = u.item_updates().collect();
+        assert_eq!(
+            all,
+            [
+                (ItemKind::EmbeddedAsset, "a", &ItemUpdate::Replace(vec![2])),
+                (ItemKind::EmbeddedAsset, "b", &ItemUpdate::Remove),
+                (ItemKind::Other, "a", &ItemUpdate::Replace(vec![3])),
+            ]
+        );
     }
 
     #[test]

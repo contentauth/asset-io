@@ -41,7 +41,9 @@ struct Shape {
 /// segment's whole payload.
 struct ItemSpec {
     info: ItemInfo,
-    extents: Vec<(SegmentId, Option<ByteRange>)>,
+    // The first extent is kept apart so the usual one-extent item allocates no list.
+    first: (SegmentId, Option<ByteRange>),
+    rest: Vec<(SegmentId, Option<ByteRange>)>,
 }
 
 /// Builds the [`WritePlan`] for a write that rearranges the segments of a source
@@ -312,7 +314,8 @@ impl<'s, 'a> PlanBuilder<'s, 'a> {
         }
         self.items.push(ItemSpec {
             info,
-            extents: ids.iter().map(|&id| (id, None)).collect(),
+            first: (ids[0], None),
+            rest: ids[1..].iter().map(|&id| (id, None)).collect(),
         });
         Ok(())
     }
@@ -325,20 +328,23 @@ impl<'s, 'a> PlanBuilder<'s, 'a> {
             if !keep(e) {
                 continue;
             }
-            let extents: Option<Vec<_>> = e
-                .extents()
-                .map(|p| {
-                    self.dest_of
-                        .get(p.segment().index())
-                        .copied()
-                        .flatten()
-                        .map(|d| (d, Some(p.range())))
-                })
-                .collect();
-            if let Some(extents) = extents {
+            let dest = |p: &crate::Extent| {
+                self.dest_of
+                    .get(p.segment().index())
+                    .copied()
+                    .flatten()
+                    .map(|d| (d, Some(p.range())))
+            };
+            let mut extents = e.extents();
+            let Some(first) = extents.next().and_then(dest) else {
+                continue;
+            };
+            let rest: Option<Vec<_>> = extents.map(dest).collect();
+            if let Some(rest) = rest {
                 self.items.push(ItemSpec {
                     info: e.info().clone(),
-                    extents,
+                    first,
+                    rest,
                 });
             }
         }
@@ -396,18 +402,20 @@ impl<'s, 'a> PlanBuilder<'s, 'a> {
         }
 
         for e in self.items {
-            let first = e.extents.first().map(|&(dest, _)| dest);
-            let info = match first {
-                Some(dest) if e.info.lacks_jumbf_type() => {
-                    let from = self.shapes[dest.index()].from;
-                    let ty =
-                        jumbf_type_of(src, &self.steps, dest, from, e.info.transfer_encoding());
-                    e.info.jumbf_type(ty)
-                }
-                _ => e.info,
+            let info = if e.info.lacks_jumbf_type() {
+                let from = self.shapes[e.first.0.index()].from;
+                let ty = jumbf_type_of(
+                    src,
+                    &self.steps,
+                    e.first.0,
+                    from,
+                    e.info.transfer_encoding(),
+                );
+                e.info.jumbf_type(ty)
+            } else {
+                e.info
             };
-            let mut parts = Vec::with_capacity(e.extents.len());
-            for (dest, carried) in e.extents {
+            let place = |(dest, carried): (SegmentId, Option<ByteRange>)| -> Result<_> {
                 let at = b.segment(dest)?.range().offset();
                 let range = match carried {
                     None => b.segment(dest)?.payload(),
@@ -419,9 +427,19 @@ impl<'s, 'a> PlanBuilder<'s, 'a> {
                         ByteRange::new(moved, r.len())?
                     }
                 };
-                parts.push((dest, range));
+                Ok((dest, range))
+            };
+            let first = place(e.first)?;
+            if e.rest.is_empty() {
+                b.item(info, &[first])?;
+            } else {
+                let mut parts = Vec::with_capacity(1 + e.rest.len());
+                parts.push(first);
+                for extent in e.rest {
+                    parts.push(place(extent)?);
+                }
+                b.item(info, &parts)?;
             }
-            b.item(info, &parts)?;
         }
         Ok(WritePlan::from_parts(b.finish()?, self.steps))
     }

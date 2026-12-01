@@ -5,6 +5,7 @@
 // at your option.
 
 use std::{
+    borrow::Cow,
     collections::{hash_map::RandomState, HashMap},
     hash::BuildHasher,
     mem::size_of,
@@ -12,14 +13,15 @@ use std::{
 };
 
 use super::{
-    invalid, u16_at, u32_at, u64_at, Directory, Entry, CENTRAL, DESCRIPTOR, END, END64, LOCAL,
-    LOCATOR, MANIFEST_PATH,
+    check_path, intern, invalid, u16_at, u32_at, u64_at, Directory, Entry, CENTRAL, DESCRIPTOR,
+    END, END64, LOCAL, LOCATOR, MANIFEST_PATH,
 };
 use crate::{
     container_api::{
         ContainerHandler, Io, ItemInfo, StructureBuilder, MAX_SEGMENTS, MAX_SEGMENT_SIZE,
     },
-    ByteRange, Error, Name, Result, SegmentId, SegmentKind, Structure,
+    ByteRange, Encoding, Error, ItemKind, Name, Result, SegmentId, SegmentKind, Structure,
+    TransferEncoding,
 };
 
 struct End {
@@ -189,6 +191,19 @@ fn parse_extras(
     })
 }
 
+/// The item of a member: its stored bytes, wrapped as its compression method says.
+pub(super) fn member_info(e: &Entry, path: &str) -> ItemInfo {
+    let transfer = match (e.flags & 1, e.method) {
+        (0, 0) => TransferEncoding::Identity,
+        (0, 8) => TransferEncoding::Deflate,
+        (1, _) => TransferEncoding::Unknown(Cow::Borrowed("zip-encrypted")),
+        (_, method) => TransferEncoding::Unknown(Cow::Owned(format!("zip-method-{method}"))),
+    };
+    ItemInfo::new(ItemKind::EmbeddedAsset, Encoding::Asset)
+        .transfer(transfer)
+        .uri(path.to_owned())
+}
+
 pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Result<Structure> {
     let end = end_record(&mut io).await?;
     // The count is bounded by the directory size, which lies within the input.
@@ -200,7 +215,10 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
     let hasher = RandomState::new();
     let mut names: HashMap<u64, usize> = HashMap::with_capacity(count);
     let mut collided: Vec<(u64, usize)> = Vec::new();
-    let mut memory = end.count * (size_of::<Entry>() + 96) as u64;
+    // The paths of all entries, one after another; `Entry::name` points into it.
+    let mut arena = String::new();
+    // Per entry: the entry, its item and uri, and the segments and bookkeeping.
+    let mut memory = end.count * (size_of::<Entry>() + size_of::<crate::Item>() + 96) as u64;
     let mut at = end.start;
     let mut local_io = io.fork();
     for ordinal in 0..end.count {
@@ -275,19 +293,8 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
                 "ZIP path encoding or Unicode override",
             ));
         }
-        let path = std::str::from_utf8(name)
-            .map_err(|_| invalid("entry path is not UTF-8"))?
-            .to_owned();
-        if path.is_empty()
-            || path.starts_with('/')
-            || path.contains(['\\', '\0', ':'])
-            || path
-                .trim_end_matches('/')
-                .split('/')
-                .any(|p| p.is_empty() || p == "." || p == "..")
-        {
-            return Err(invalid("unsafe or ambiguous entry path"));
-        }
+        let path = std::str::from_utf8(name).map_err(|_| invalid("entry path is not UTF-8"))?;
+        check_path(path)?;
         memory += 2 * path.len() as u64;
         if memory > MAX_SEGMENT_SIZE {
             return Err(Error::LimitExceeded {
@@ -295,8 +302,8 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
                 limit: MAX_SEGMENT_SIZE,
             });
         }
-        let hash = hasher.hash_one(&path);
-        let same = |i: usize| entries[i].path == path;
+        let hash = hasher.hash_one(path);
+        let same = |i: usize| entries[i].path_in(&arena) == path;
         match names.get(&hash) {
             None => {
                 names.insert(hash, entries.len());
@@ -319,8 +326,11 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
             return Err(invalid("manifest must be stored with flags zero"));
         }
         let content_end = checked_end(local + header as u64, compressed, end.start)?;
+        let is_dir = path.ends_with('/');
+        let (name_at, name_len) = intern(&mut arena, path)?;
         let mut e = Entry {
-            path,
+            name: name_at,
+            name_len,
             local: ByteRange::new(local, 0)?,
             central: ByteRange::new(at, len as u64)?,
             local_id: SegmentId::from_index(0)?,
@@ -331,9 +341,10 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
             uncompressed,
             crc: u32_at(&fixed, 16),
             flags,
+            method,
             large_sizes: u32_at(&fixed, 20) == u32::MAX || u32_at(&fixed, 24) == u32::MAX,
         };
-        let descriptor = descriptor(&mut local_io, content_end, end.start, &e, &h).await?;
+        let descriptor = descriptor(&mut local_io, content_end, end.start, &e, is_dir, &h).await?;
         e.local = ByteRange::new(local, header as u64 + compressed + descriptor as u64)?;
         order.push((local, entries.len(), header as u32, descriptor));
         entries.push(e);
@@ -347,18 +358,22 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
     // Equal offsets are rejected below as overlapping local entries.
     order.sort_unstable_by_key(|&(local, ..)| local);
     let mut b = StructureBuilder::new(handler, "application/zip", io.len());
+    // One local and one central segment per entry, an item for most of them, and a
+    // few for the end records and gaps.
+    b.reserve(2 * entries.len() + 4, entries.len());
     for (ordinal, (local, index, header, descriptor)) in order.into_iter().enumerate() {
         if ordinal % 64 == 0 {
             io.yield_now().await;
         }
         let e = &mut entries[index];
+        let path = e.path_in(&arena);
         if local < b.cursor() {
             return Err(invalid("overlapping local entries"));
         }
         if local > b.cursor() {
             b.push_span(SegmentKind::Other, Name::None, 0, local - b.cursor(), 0)?;
         }
-        e.local_id = if e.path == MANIFEST_PATH {
+        e.local_id = if path == MANIFEST_PATH {
             b.push_item(
                 SegmentKind::Metadata,
                 Name::Id(LOCAL as u64),
@@ -367,13 +382,22 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
                 descriptor,
                 ItemInfo::c2pa(),
             )?
-        } else {
+        } else if path.ends_with('/') {
             b.push_span(
                 SegmentKind::MediaData,
                 Name::Id(LOCAL as u64),
                 header,
                 e.compressed,
                 descriptor,
+            )?
+        } else {
+            b.push_item(
+                SegmentKind::MediaData,
+                Name::Id(LOCAL as u64),
+                header,
+                e.compressed,
+                descriptor,
+                member_info(e, path),
             )?
         };
     }
@@ -414,6 +438,7 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
     )?;
     b.attach(Arc::new(Directory {
         entries,
+        names: arena,
         start: end.start,
         end64,
         locator,
@@ -422,7 +447,14 @@ pub(super) async fn parse(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Res
     b.finish()
 }
 
-async fn descriptor(io: &mut Io, at: u64, bound: u64, e: &Entry, h: &[u8]) -> Result<u16> {
+async fn descriptor(
+    io: &mut Io,
+    at: u64,
+    bound: u64,
+    e: &Entry,
+    dir: bool,
+    h: &[u8],
+) -> Result<u16> {
     if e.flags & 8 == 0 {
         return Ok(0);
     }
@@ -435,7 +467,7 @@ async fn descriptor(io: &mut Io, at: u64, bound: u64, e: &Entry, h: &[u8]) -> Re
     // Some writers omit descriptors for empty directory entries.
     let needed = (bound - at).min(base + 4) as usize;
     let bytes = &io.fetch(at, needed).await?[..needed];
-    if e.path.ends_with('/')
+    if dir
         && e.compressed == 0
         && e.uncompressed == 0
         && (bytes.len() < base as usize || u32_at(bytes, 0) == LOCAL || u32_at(bytes, 0) == CENTRAL)

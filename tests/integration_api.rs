@@ -134,6 +134,28 @@ fn plan_places_a_manifest_that_is_not_there_yet() {
 }
 
 #[test]
+fn containers_without_item_changes_refuse_them() {
+    let reg = HandlerRegistry::builtin();
+    let replace = Updates::new().replace_item(ItemKind::EmbeddedAsset, "a.txt", b"x".to_vec());
+    let mut ran = 0;
+    for (name, bytes) in fixtures() {
+        let Ok(s) = open(&reg, &bytes) else {
+            continue;
+        };
+        // Neither a plan nor a write may silently drop the change.
+        assert!(
+            matches!(
+                s.write_plan(&replace),
+                Err(asset_io::Error::UnsupportedItem(ItemKind::EmbeddedAsset))
+            ),
+            "{name}"
+        );
+        ran += 1;
+    }
+    assert!(ran > 0, "no fixtures");
+}
+
+#[test]
 fn a_reader_sees_original_and_update_as_one_store() {
     let reg = HandlerRegistry::builtin();
     let bytes =

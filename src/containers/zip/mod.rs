@@ -61,7 +61,10 @@ const DESCRIPTOR: u32 = 0x0807_4b50;
 
 #[derive(Debug, Clone)]
 struct Entry {
-    path: String,
+    // The path: `name_len` bytes at `name` in the owning `Directory::names`. One
+    // shared string instead of an allocation per entry.
+    name: u32,
+    name_len: u16,
     local: ByteRange,
     central: ByteRange,
     local_id: SegmentId,
@@ -73,16 +76,43 @@ struct Entry {
     uncompressed: u64,
     crc: u32,
     flags: u16,
+    method: u16,
     large_sizes: bool,
 }
 
 #[derive(Debug, Clone)]
 struct Directory {
     entries: Vec<Entry>,
+    names: String,
     start: u64,
     end64: Option<SegmentId>,
     locator: Option<SegmentId>,
     end: SegmentId,
+}
+
+impl Directory {
+    fn path(&self, e: &Entry) -> &str {
+        e.path_in(&self.names)
+    }
+
+    fn is_manifest(&self, e: &Entry) -> bool {
+        self.path(e) == MANIFEST_PATH
+    }
+}
+
+impl Entry {
+    fn path_in<'a>(&self, names: &'a str) -> &'a str {
+        let at = self.name as usize;
+        names.get(at..at + self.name_len as usize).unwrap_or("")
+    }
+}
+
+/// Appends `path` to `names` and returns where it is.
+fn intern(names: &mut String, path: &str) -> Result<(u32, u16)> {
+    let at = u32::try_from(names.len()).map_err(|_| invalid("entry paths too large"))?;
+    let len = u16::try_from(path.len()).map_err(|_| invalid("entry path too long"))?;
+    names.push_str(path);
+    Ok((at, len))
 }
 
 fn directory(structure: &Structure) -> Result<&Directory> {
@@ -97,11 +127,11 @@ fn directory(structure: &Structure) -> Result<&Directory> {
 /// order. Each range covers the local header, raw content and data descriptor.
 /// Borrows retained parsing state; performs no I/O or allocation.
 pub fn entry_ranges(structure: &Structure) -> Result<impl Iterator<Item = (&str, ByteRange)>> {
-    Ok(directory(structure)?
-        .entries
+    let d = directory(structure)?;
+    Ok(d.entries
         .iter()
-        .filter(|e| e.path != MANIFEST_PATH)
-        .map(|e| (e.path.as_str(), e.local)))
+        .map(|e| (d.path(e), e.local))
+        .filter(|&(path, _)| path != MANIFEST_PATH))
 }
 
 /// Ranges to hash sequentially for `zip_central_directory_hash`: the entire
@@ -110,7 +140,7 @@ pub fn entry_ranges(structure: &Structure) -> Result<impl Iterator<Item = (&str,
 pub fn central_directory_ranges(structure: &Structure) -> Result<Vec<ByteRange>> {
     let d = directory(structure)?;
     let end = structure.total_size();
-    match d.entries.iter().find(|e| e.path == MANIFEST_PATH) {
+    match d.entries.iter().find(|e| d.is_manifest(e)) {
         Some(entry) => {
             let crc = entry.central.offset() + 16;
             Ok(vec![
@@ -130,7 +160,7 @@ pub fn manifest_mutable_ranges(structure: &Structure) -> Result<Vec<ByteRange>> 
     let e = d
         .entries
         .iter()
-        .find(|e| e.path == MANIFEST_PATH)
+        .find(|e| d.is_manifest(e))
         .ok_or(Error::NotFound {
             what: "ZIP manifest",
         })?;
@@ -245,7 +275,7 @@ impl ContainerHandler for ZipHandler {
         let e = d
             .entries
             .iter()
-            .find(|e| e.local_id == segment && e.path == MANIFEST_PATH)
+            .find(|e| e.local_id == segment && d.is_manifest(e))
             .ok_or(Error::NotFound {
                 what: "ZIP manifest entry",
             })?;
@@ -267,6 +297,22 @@ impl ContainerHandler for ZipHandler {
         out.write_all(&crc)?;
         Ok(())
     }
+}
+
+/// Rejects an entry path that is empty, absolute, contains a separator other than `/`,
+/// `:` or NUL, or has an empty, `.` or `..` component. Directory paths end in `/`.
+fn check_path(path: &str) -> Result<()> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.contains(['\\', '\0', ':'])
+        || path
+            .trim_end_matches('/')
+            .split('/')
+            .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return Err(invalid("unsafe or ambiguous entry path"));
+    }
+    Ok(())
 }
 
 fn invalid(message: &str) -> Error {

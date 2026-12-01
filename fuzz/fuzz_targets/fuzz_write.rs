@@ -15,7 +15,9 @@
 
 use std::io::Cursor;
 
-use asset_io::{containers::bmff::BmffUpdates, HandlerRegistry, NullSink, Structure, Updates};
+use asset_io::{
+    containers::bmff::BmffUpdates, HandlerRegistry, ItemKind, NullSink, Structure, Updates,
+};
 use libfuzzer_sys::fuzz_target;
 
 const XPACKET: &[u8] = b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
@@ -33,7 +35,19 @@ fuzz_target!(|data: &[u8]| {
     };
 
     let store = asset_io::testing::c2pa_store(&[b"manifest"]);
+    // A member the asset has, if it lists any, and one it does not.
+    let member = structure
+        .items_of(ItemKind::EmbeddedAsset)
+        .find_map(|i| i.uri())
+        .unwrap_or("fuzz/member.txt")
+        .to_owned();
     let cases = [
+        Updates::new().replace_item(ItemKind::EmbeddedAsset, member.as_str(), vec![1; 17]),
+        Updates::new().replace_item(ItemKind::EmbeddedAsset, member.as_str(), Vec::new()),
+        Updates::new().remove_item(ItemKind::EmbeddedAsset, member.as_str()),
+        Updates::new()
+            .replace_item(ItemKind::EmbeddedAsset, "fuzz/new.txt", vec![2; 5])
+            .set_c2pa(store.clone()),
         Updates::new(),
         Updates::new().set_xmp(b"<test>fuzz</test>".to_vec()),
         Updates::new().set_xmp(XPACKET.to_vec()),

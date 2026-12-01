@@ -4,23 +4,47 @@
 // or the MIT license (http://opensource.org/licenses/MIT),
 // at your option.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use super::{
-    directory, invalid, u16_at, u32_at, Directory, Entry, CENTRAL, END, END64, LOCAL, LOCATOR,
-    MANIFEST_PATH,
+    check_path, directory, intern, invalid, u16_at, u32_at, Directory, Entry, CENTRAL, END, END64,
+    LOCAL, LOCATOR, MANIFEST_PATH,
 };
 use crate::{
     container_api::{
-        attachment, Io, ItemInfo, MetadataUpdate, PlanBuilder, WritePlan, MAX_SEGMENT_SIZE,
+        attachment, Io, ItemInfo, ItemUpdate, MetadataUpdate, PlanBuilder, WritePlan,
+        MAX_SEGMENT_SIZE,
     },
-    ByteRange, Error, ItemKind, Name, Result, Role, SegmentId, SegmentKind, Structure, Updates,
+    ByteRange, Encoding, Error, ItemKind, Name, Result, Role, SegmentId, SegmentKind, Structure,
+    Updates,
 };
 
-async fn manifest<'a>(
+/// What the plan does with one entry of the source.
+#[derive(Clone, Copy)]
+enum Act<'a> {
+    /// Keep the entry's bytes.
+    Copy,
+    /// Write the manifest, replacing or adding the entry.
+    Manifest(&'a [u8]),
+    /// Write a stored member with this content, replacing or adding the entry.
+    Member(&'a [u8]),
+}
+
+/// Segment-order marker for a source segment that is not an entry.
+const NOT_AN_ENTRY: usize = usize::MAX;
+/// Segment-order marker for the local record of an entry the write drops.
+const DROPPED: usize = usize::MAX - 1;
+
+/// A new stored, unencrypted local record holding `data`, written at the end of the
+/// output so far. Returns the entry and its central-directory header, which is
+/// written once the directory is.
+async fn stored<'a>(
     b: &mut PlanBuilder<'_, 'a>,
     io: &Io,
+    name: (u32, u16),
+    path: &str,
     data: &'a [u8],
+    manifest: bool,
 ) -> Result<(Entry, Vec<u8>)> {
     let start = b.len();
     let mut crc = crc32fast::Hasher::new();
@@ -29,25 +53,28 @@ async fn manifest<'a>(
         io.yield_now().await;
     }
     let crc = crc.finalize();
-    // MAX_SEGMENT_SIZE keeps the stored manifest below the ZIP64 size threshold.
-    let size = u32::try_from(data.len()).map_err(|_| invalid("manifest size overflow"))?;
+    // MAX_SEGMENT_SIZE keeps the stored content below the ZIP64 size threshold.
+    let size = u32::try_from(data.len()).map_err(|_| invalid("entry size overflow"))?;
     let offset64 = start >= u32::MAX as u64;
-    let name = MANIFEST_PATH.as_bytes();
+    let bytes = path.as_bytes();
+    // Bit 11: the path is UTF-8, which a non-ASCII path needs.
+    let flags: u16 = if path.is_ascii() { 0 } else { 0x800 };
     // Shared fields from version-needed through name length; DOS date 1980-01-01.
     let fields = |version: u16| {
-        let mut h = Vec::with_capacity(46 + name.len() + 12);
+        let mut h = Vec::with_capacity(46 + bytes.len() + 12);
         h.extend_from_slice(&version.to_le_bytes());
-        h.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0x21, 0]);
+        h.extend_from_slice(&flags.to_le_bytes());
+        h.extend_from_slice(&[0, 0, 0, 0, 0x21, 0]);
         h.extend_from_slice(&crc.to_le_bytes());
         h.extend_from_slice(&size.to_le_bytes());
         h.extend_from_slice(&size.to_le_bytes());
-        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
         h
     };
     let mut head = LOCAL.to_le_bytes().to_vec();
     head.extend(fields(20));
     head.extend_from_slice(&[0, 0]);
-    head.extend_from_slice(name);
+    head.extend_from_slice(bytes);
     let mut central = CENTRAL.to_le_bytes().to_vec();
     let version: u16 = if offset64 { 45 } else { 20 };
     central.extend_from_slice(&version.to_le_bytes());
@@ -55,28 +82,33 @@ async fn manifest<'a>(
     central.extend_from_slice(&(if offset64 { 12u16 } else { 0 }).to_le_bytes());
     central.extend_from_slice(&[0; 10]);
     central.extend_from_slice(&(if offset64 { u32::MAX } else { start as u32 }).to_le_bytes());
-    central.extend_from_slice(name);
+    central.extend_from_slice(bytes);
     if offset64 {
         central.extend_from_slice(&[1, 0, 8, 0]);
         central.extend_from_slice(&start.to_le_bytes());
     }
-    let id = b.put_segment(
-        SegmentKind::Metadata,
-        Name::Id(LOCAL as u64),
-        head,
-        data,
-        &[][..],
-    )?;
-    b.item(ItemInfo::c2pa(), &[id])?;
+    let kind = if manifest {
+        SegmentKind::Metadata
+    } else {
+        SegmentKind::MediaData
+    };
+    let id = b.put_segment(kind, Name::Id(LOCAL as u64), head, data, &[][..])?;
+    let info = if manifest {
+        ItemInfo::c2pa()
+    } else {
+        ItemInfo::new(ItemKind::EmbeddedAsset, Encoding::Asset).uri(path.to_owned())
+    };
+    b.item(info, &[id])?;
     Ok((
         Entry {
-            path: MANIFEST_PATH.to_owned(),
+            name: name.0,
+            name_len: name.1,
             local: ByteRange::new(start, b.len() - start)?,
             central: ByteRange::new(0, 0)?,
             local_id: id,
             central_id: SegmentId::from_index(0)?,
             offset_field: if offset64 {
-                (46 + MANIFEST_PATH.len() + 4) as u32
+                (46 + bytes.len() + 4) as u32
             } else {
                 42
             },
@@ -84,7 +116,8 @@ async fn manifest<'a>(
             compressed: data.len() as u64,
             uncompressed: data.len() as u64,
             crc,
-            flags: 0,
+            flags,
+            method: 0,
             large_sizes: false,
         },
         central,
@@ -100,10 +133,42 @@ pub(super) async fn plan<'a>(
         return Err(Error::UnsupportedItem(ItemKind::Xmp));
     }
     let d = directory(src)?;
-    let old = d.entries.iter().find(|e| e.path == MANIFEST_PATH);
+    // Member changes, in the order they were made. Other kinds are left for the
+    // placement check to reject.
+    let mut edits: Vec<(&'a str, &'a ItemUpdate)> = Vec::new();
+    for (kind, uri, update) in updates.item_updates() {
+        if kind != ItemKind::EmbeddedAsset {
+            continue;
+        }
+        check_path(uri)?;
+        if uri.ends_with('/') || uri == MANIFEST_PATH {
+            return Err(Error::UnsupportedFeature(
+                "only files other than the manifest may be replaced in a ZIP",
+            ));
+        }
+        if let ItemUpdate::Replace(data) = update {
+            if data.len() as u64 > MAX_SEGMENT_SIZE {
+                return Err(Error::LimitExceeded {
+                    what: "ZIP entry size",
+                    limit: MAX_SEGMENT_SIZE,
+                });
+            }
+        }
+        if uri.len() > u16::MAX as usize {
+            return Err(invalid("entry path too long"));
+        }
+        edits.push((uri, update));
+    }
+    let edit_of: HashMap<&str, usize> = edits
+        .iter()
+        .enumerate()
+        .map(|(i, &(uri, _))| (uri, i))
+        .collect();
+    let old = d.entries.iter().find(|e| d.is_manifest(e));
     let mut b = PlanBuilder::new(src);
-    if matches!(updates.c2pa(), MetadataUpdate::Keep)
-        || old.is_none() && matches!(updates.c2pa(), MetadataUpdate::Remove)
+    if edits.is_empty()
+        && (matches!(updates.c2pa(), MetadataUpdate::Keep)
+            || old.is_none() && matches!(updates.c2pa(), MetadataUpdate::Remove))
     {
         for i in 0..src.segments().len() {
             if i % 64 == 0 {
@@ -121,31 +186,56 @@ pub(super) async fn plan<'a>(
         );
         return b.finish();
     }
-    let data = match updates.c2pa() {
+    let manifest = match updates.c2pa() {
         MetadataUpdate::Set(data) => Some(data.as_slice()),
         _ => None,
     };
-    if data.is_some_and(|data| data.len() as u64 > MAX_SEGMENT_SIZE) {
+    if manifest.is_some_and(|data| data.len() as u64 > MAX_SEGMENT_SIZE) {
         return Err(Error::LimitExceeded {
             what: "ZIP manifest size",
             limit: MAX_SEGMENT_SIZE,
         });
     }
-    let mut entries = Vec::new();
-    // Source local offsets, and the entry index of each source segment.
-    let mut old_locals = Vec::new();
-    let mut order = vec![usize::MAX; src.segments().len()];
+    let mut names = d.names.clone();
+    let mut entries = Vec::with_capacity(d.entries.len() + 1);
+    let mut acts = Vec::with_capacity(d.entries.len() + 1);
+    // Source local offsets (`u64::MAX` for a new entry), the new central header of an
+    // entry the write makes, and the entry index of each source segment.
+    let mut old_locals = Vec::with_capacity(d.entries.len() + 1);
+    let mut centrals: Vec<Option<Vec<u8>>> = Vec::with_capacity(d.entries.len() + 1);
+    let mut order = vec![NOT_AN_ENTRY; src.segments().len()];
+    let mut used = vec![false; edits.len()];
     for (i, e) in d.entries.iter().enumerate() {
         if i % 64 == 0 {
             io.yield_now().await;
         }
-        if data.is_some() || e.path != MANIFEST_PATH {
-            order[e.local_id.index()] = entries.len();
-            old_locals.push(e.local.offset());
-            entries.push(e.clone());
+        let path = d.path(e);
+        let act = if path == MANIFEST_PATH {
+            match updates.c2pa() {
+                MetadataUpdate::Set(data) => Some(Act::Manifest(data)),
+                MetadataUpdate::Remove => None,
+                _ => Some(Act::Copy),
+            }
+        } else if let Some(&k) = edit_of.get(path) {
+            used[k] = true;
+            match edits[k].1 {
+                ItemUpdate::Replace(data) => Some(Act::Member(data)),
+                _ => None,
+            }
+        } else {
+            Some(Act::Copy)
+        };
+        match act {
+            Some(act) => {
+                order[e.local_id.index()] = entries.len();
+                old_locals.push(e.local.offset());
+                centrals.push(None);
+                acts.push(act);
+                entries.push(e.clone());
+            }
+            None => order[e.local_id.index()] = DROPPED,
         }
     }
-    let mut new_central = None;
     for (i, segment) in src.segments().iter().enumerate() {
         if segment.range().offset() >= d.start {
             break;
@@ -154,40 +244,63 @@ pub(super) async fn plan<'a>(
             io.yield_now().await;
         }
         let sid = SegmentId::from_index(i)?;
-        let index = order[i];
-        if index != usize::MAX {
-            let e = &mut entries[index];
-            if e.path == MANIFEST_PATH {
-                if let Some(data) = data {
-                    let (entry, central) = manifest(&mut b, &io, data).await?;
-                    *e = entry;
-                    new_central = Some(central);
-                }
-            } else {
-                let start = b.len();
-                e.local_id = b.copy_segment(sid)?;
-                e.local = ByteRange::new(start, segment.range().len())?;
+        match order[i] {
+            NOT_AN_ENTRY => {
+                b.copy_segment(sid)?;
             }
-        } else if old.is_none_or(|e| e.local_id != sid) {
-            b.copy_segment(sid)?;
+            DROPPED => {}
+            index => {
+                let e = &mut entries[index];
+                match acts[index] {
+                    Act::Copy => {
+                        let start = b.len();
+                        e.local_id = b.copy_segment(sid)?;
+                        e.local = ByteRange::new(start, segment.range().len())?;
+                    }
+                    Act::Manifest(data) => {
+                        let (entry, central) =
+                            stored(&mut b, &io, (e.name, e.name_len), MANIFEST_PATH, data, true)
+                                .await?;
+                        *e = entry;
+                        centrals[index] = Some(central);
+                    }
+                    Act::Member(data) => {
+                        let path = e.path_in(&names).to_owned();
+                        let (entry, central) =
+                            stored(&mut b, &io, (e.name, e.name_len), &path, data, false).await?;
+                        *e = entry;
+                        centrals[index] = Some(central);
+                    }
+                }
+            }
         }
     }
-    if old.is_none() {
-        if let Some(data) = data {
-            let (entry, central) = manifest(&mut b, &io, data).await?;
-            entries.push(entry);
-            new_central = Some(central);
-        }
+    // Entries the source has no counterpart for: new members, then a new manifest.
+    let mut added: Vec<(&str, &'a [u8], bool)> = edits
+        .iter()
+        .zip(&used)
+        .filter(|(_, &used)| !used)
+        .filter_map(|(&(uri, update), _)| match update {
+            ItemUpdate::Replace(data) => Some((uri, data.as_slice(), false)),
+            _ => None,
+        })
+        .collect();
+    if let (None, Some(data)) = (old, manifest) {
+        added.push((MANIFEST_PATH, data, true));
+    }
+    for (path, data, is_manifest) in added {
+        let name = intern(&mut names, path)?;
+        let (entry, central) = stored(&mut b, &io, name, path, data, is_manifest).await?;
+        old_locals.push(u64::MAX);
+        centrals.push(Some(central));
+        entries.push(entry);
     }
     let start = b.len();
     for (i, e) in entries.iter_mut().enumerate() {
         if i % 64 == 0 {
             io.yield_now().await;
         }
-        if e.path == MANIFEST_PATH {
-            let central = new_central
-                .take()
-                .ok_or_else(|| invalid("missing manifest central header"))?;
+        if let Some(central) = centrals[i].take() {
             let at = b.len();
             e.central_id = b.put_segment(
                 SegmentKind::Other,
@@ -205,6 +318,7 @@ pub(super) async fn plan<'a>(
             copy_central(&mut b, &mut io, e).await?;
         }
     }
+    b.carry_items(|_| true);
     let size = b.len() - start;
     let count = entries.len() as u64;
     let zip64 = d.end64.is_some()
@@ -248,6 +362,7 @@ pub(super) async fn plan<'a>(
     let end = put_end(&mut b, Some(d.end), END, h)?;
     b.attach(Arc::new(Directory {
         entries,
+        names,
         start,
         end64,
         locator,

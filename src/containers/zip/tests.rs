@@ -305,12 +305,8 @@ fn manifest_replacement_removal_and_two_pass_hashes() {
         members
     );
     let parsed = parse(&patched);
-    let e = directory(&parsed)
-        .unwrap()
-        .entries
-        .iter()
-        .find(|e| e.path == MANIFEST_PATH)
-        .unwrap();
+    let d = directory(&parsed).unwrap();
+    let e = d.entries.iter().find(|e| d.is_manifest(e)).unwrap();
     let mut crc = Crc32::new();
     crc.update(&signed);
     assert_eq!(e.crc, crc.finalize());
@@ -658,7 +654,7 @@ fn huge_members_parse_and_plan_with_bounded_io_and_zip64_offsets() {
     central[20..24].copy_from_slice(&u32::MAX.to_le_bytes());
     central[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
     central[30..32].copy_from_slice(&20u16.to_le_bytes());
-    let at = 46 + e.path.len();
+    let at = 46 + e.name_len as usize;
     central.splice(
         at..at,
         [
@@ -693,12 +689,8 @@ fn huge_members_parse_and_plan_with_bounded_io_and_zip64_offsets() {
     let plan = s.write_plan(&mut sparse, &updates).unwrap();
     validate(&plan, len).unwrap();
     let output = plan.structure();
-    let manifest = directory(output)
-        .unwrap()
-        .entries
-        .iter()
-        .find(|e| e.path == MANIFEST_PATH)
-        .unwrap();
+    let d = directory(output).unwrap();
+    let manifest = d.entries.iter().find(|e| d.is_manifest(e)).unwrap();
     assert!(manifest.local.offset() > u32::MAX as u64);
     assert!(manifest.offset64);
     assert!(sparse.read < 256 * 1024);
@@ -899,4 +891,248 @@ fn regenerate_zip_fuzz_seeds() {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
     }
+}
+
+fn item_uris(s: &Structure) -> Vec<(String, String)> {
+    s.items_of(crate::ItemKind::EmbeddedAsset)
+        .map(|i| {
+            (
+                i.uri().expect("members have a uri").to_owned(),
+                i.transfer().as_str().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn content(bytes: &[u8], s: &Structure, uri: &str) -> Vec<u8> {
+    let item = s
+        .items_of(crate::ItemKind::EmbeddedAsset)
+        .find(|i| i.uri() == Some(uri))
+        .expect("item exists");
+    s.read_content(&mut Cursor::new(bytes), item)
+        .expect("content reads")
+}
+
+fn replace(uri: &str, data: &[u8]) -> Updates {
+    Updates::new().replace_item(crate::ItemKind::EmbeddedAsset, uri, data.to_vec())
+}
+
+fn sample() -> Vec<u8> {
+    let mut packed = Member::stored("deflated.txt", b"hello");
+    packed.packed = Some(b"\xcb\x48\xcd\xc9\xc9\x07\x00");
+    let mut encrypted = Member::stored("encrypted.bin", b"opaque ciphertext");
+    encrypted.flags = 1;
+    archive(
+        &[
+            Member::stored("[Content_Types].xml", b"<Types/>"),
+            Member::stored("dir/", b""),
+            Member::stored("dir/a.txt", b"alpha"),
+            packed,
+            encrypted,
+            Member::stored("z.txt", b"omega"),
+        ],
+        false,
+        false,
+        b"comment",
+    )
+}
+
+#[test]
+fn members_are_items_with_their_transfer_encoding() {
+    let s = parse(&sample());
+    assert_eq!(
+        item_uris(&s),
+        [
+            ("[Content_Types].xml", "identity"),
+            ("dir/a.txt", "identity"),
+            ("deflated.txt", "deflate"),
+            ("encrypted.bin", "unknown"),
+            ("z.txt", "identity"),
+        ]
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+    );
+    assert_eq!(content(&sample(), &s, "dir/a.txt"), b"alpha");
+    let with_manifest = rewrite(
+        handler(),
+        &sample(),
+        &Updates::new().set_c2pa(c2pa_store_of_len(200)),
+    )
+    .unwrap();
+    // The manifest is not a member, and every member is still an item.
+    assert_eq!(item_uris(&with_manifest.1).len(), 5);
+    assert_eq!(with_manifest.1.items_of(crate::ItemKind::C2pa).count(), 1);
+}
+
+#[test]
+fn replacing_adding_and_removing_members() {
+    let source = sample();
+    let updates = replace(
+        "[Content_Types].xml",
+        b"<Types><Default Extension=\"c2pa\"/></Types>",
+    )
+    .replace_item(
+        crate::ItemKind::EmbeddedAsset,
+        "new/file.txt",
+        b"new".to_vec(),
+    )
+    .replace_item(crate::ItemKind::EmbeddedAsset, "dir/a.txt", Vec::new())
+    .remove_item(crate::ItemKind::EmbeddedAsset, "z.txt")
+    .remove_item(crate::ItemKind::EmbeddedAsset, "not/there.txt");
+    let (output, s) = rewrite(handler(), &source, &updates).unwrap();
+    assert_eq!(
+        content(&output, &s, "[Content_Types].xml"),
+        b"<Types><Default Extension=\"c2pa\"/></Types>"
+    );
+    assert_eq!(content(&output, &s, "dir/a.txt"), b"");
+    assert_eq!(content(&output, &s, "new/file.txt"), b"new");
+    let names: Vec<_> = entry_ranges(&s)
+        .unwrap()
+        .map(|(n, _)| n.to_owned())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "[Content_Types].xml",
+            "dir/",
+            "dir/a.txt",
+            "deflated.txt",
+            "encrypted.bin",
+            "new/file.txt"
+        ]
+    );
+    // Untouched members, deflated and encrypted ones included, keep their bytes.
+    let before = parse(&source);
+    for name in ["dir/", "deflated.txt", "encrypted.bin"] {
+        let old = entry_ranges(&before)
+            .unwrap()
+            .find(|(n, _)| *n == name)
+            .unwrap();
+        let new = entry_ranges(&s).unwrap().find(|(n, _)| *n == name).unwrap();
+        assert_eq!(slice(&source, old.1), slice(&output, new.1), "{name}");
+    }
+    // An independent reader accepts the archive and agrees.
+    let mut zip = ::zip::ZipArchive::new(Cursor::new(&output)).unwrap();
+    let mut text = String::new();
+    zip.by_name("[Content_Types].xml")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "<Types><Default Extension=\"c2pa\"/></Types>");
+    assert!(zip.by_name("z.txt").is_err());
+    assert_eq!(zip.len(), 6);
+}
+
+#[test]
+fn replaced_members_and_the_manifest_share_one_plan() {
+    let source = sample();
+    let updates = replace("z.txt", &[7; 1000]).set_c2pa(c2pa_store_of_len(300));
+    let (output, planned) = rewrite(handler(), &source, &updates).unwrap();
+    // The planned geometry is the written one, so a collection hash computed from the
+    // plan covers the final bytes.
+    let written = parse(&output);
+    assert_eq!(
+        entry_ranges(&planned).unwrap().collect::<Vec<_>>(),
+        entry_ranges(&written).unwrap().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        central_directory_ranges(&planned).unwrap(),
+        central_directory_ranges(&written).unwrap()
+    );
+    assert_eq!(content(&output, &written, "z.txt"), [7; 1000]);
+    // The manifest can still be filled in place.
+    assert!(written.items_of(crate::ItemKind::C2pa).next().is_some());
+}
+
+#[test]
+fn members_are_replaced_in_zip64_archives_and_with_descriptors() {
+    let mut with_descriptor = Member::stored("d.txt", b"descriptor");
+    with_descriptor.descriptor = Some(true);
+    let mut big = Member::stored("z64.txt", b"zip64");
+    big.zip64 = true;
+    let source = archive(
+        &[
+            Member::stored("a.txt", b"a"),
+            with_descriptor,
+            big,
+            Member::stored("b.txt", b"b"),
+        ],
+        true,
+        false,
+        b"",
+    );
+    for target in ["a.txt", "d.txt", "z64.txt", "b.txt"] {
+        let (output, s) = rewrite(handler(), &source, &replace(target, &[1; 64])).unwrap();
+        assert_eq!(content(&output, &s, target), [1; 64], "{target}");
+        let mut zip = ::zip::ZipArchive::new(Cursor::new(&output)).unwrap();
+        assert_eq!(zip.len(), 4);
+        assert!(zip.by_name(target).is_ok());
+    }
+}
+
+#[test]
+fn unsupported_and_unsafe_item_changes_are_refused() {
+    use crate::ItemKind::{C2pa, EmbeddedAsset, Other, Xmp};
+    let source = sample();
+    let refused = |updates: Updates| rewrite(handler(), &source, &updates).is_err();
+    for uri in [
+        "",
+        "/abs.txt",
+        "../up.txt",
+        "a/../b.txt",
+        "a\\b.txt",
+        "c:evil",
+        "dir/",
+        MANIFEST_PATH,
+    ] {
+        assert!(refused(replace(uri, b"x")), "replace {uri:?}");
+        assert!(
+            refused(Updates::new().remove_item(EmbeddedAsset, uri)),
+            "remove {uri:?}"
+        );
+    }
+    assert!(refused(replace(&"p".repeat(70_000), b"x")));
+    // XMP and C2PA have their own updates, and other kinds are not ZIP members.
+    for kind in [Xmp, C2pa, Other] {
+        assert!(refused(Updates::new().replace_item(
+            kind,
+            "z.txt",
+            b"x".to_vec()
+        )));
+    }
+    for kind in [Xmp, C2pa] {
+        assert!(refused(Updates::new().remove_item(kind, "z.txt")));
+    }
+}
+
+#[test]
+fn non_ascii_member_paths_are_marked_utf8() {
+    let (output, s) = rewrite(handler(), &sample(), &replace("dir/é.txt", b"x")).unwrap();
+    assert_eq!(content(&output, &s, "dir/é.txt"), b"x");
+    let mut zip = ::zip::ZipArchive::new(Cursor::new(&output)).unwrap();
+    assert!(zip.by_name("dir/é.txt").is_ok());
+}
+
+#[test]
+fn many_item_changes_stay_linear() {
+    let members: Vec<_> = (0..3000).map(|i| format!("m/{i:05}.bin")).collect();
+    let source = archive(
+        &members
+            .iter()
+            .map(|n| Member::stored(n, b"x"))
+            .collect::<Vec<_>>(),
+        false,
+        false,
+        b"",
+    );
+    let mut updates = Updates::new();
+    for (i, name) in members.iter().enumerate().step_by(2) {
+        updates = if i % 4 == 0 {
+            updates.replace_item(crate::ItemKind::EmbeddedAsset, name.as_str(), vec![2; 8])
+        } else {
+            updates.remove_item(crate::ItemKind::EmbeddedAsset, name.as_str())
+        };
+    }
+    let (output, s) = rewrite(handler(), &source, &updates).unwrap();
+    assert_eq!(entry_ranges(&s).unwrap().count(), 3000 - 750);
+    assert_eq!(content(&output, &s, "m/00000.bin"), [2; 8]);
 }

@@ -507,7 +507,8 @@ impl Structure {
     /// it, and reports [`Error::UnsupportedFormat`] if it describes its writes some
     /// other way.
     ///
-    /// An XMP or C2PA value that `updates` sets must appear in the plan's output;
+    /// An XMP or C2PA value that `updates` sets, and every
+    /// [item change](crate::Updates::replace_item), must appear in the plan's output;
     /// if the handler cannot place it the plan is [`Error::UnsupportedItem`].
     pub fn write_plan<'a>(
         &self,
@@ -521,9 +522,13 @@ impl Structure {
 }
 
 /// [`Error::UnsupportedItem`] for a value `updates` sets that the plan does not
-/// write, so no handler can silently drop one.
+/// write, or an item change the output does not show, so no handler can silently
+/// drop one.
 pub(crate) fn check_updates_placed(plan: &WritePlan<'_>, updates: &crate::Updates) -> Result<()> {
-    use crate::{updates::MetadataUpdate, ItemKind};
+    use crate::{
+        updates::{ItemUpdate, MetadataUpdate},
+        ItemKind,
+    };
     for (kind, update) in [
         (ItemKind::Xmp, updates.xmp()),
         (ItemKind::C2pa, updates.c2pa()),
@@ -531,6 +536,19 @@ pub(crate) fn check_updates_placed(plan: &WritePlan<'_>, updates: &crate::Update
         if matches!(update, MetadataUpdate::Set(data) if !data.is_empty())
             && plan.written_items(kind).next().is_none()
         {
+            return Err(Error::UnsupportedItem(kind));
+        }
+    }
+    for (kind, uri, update) in updates.item_updates() {
+        let supported = matches!(kind, ItemKind::EmbeddedAsset | ItemKind::Other);
+        let placed = match update {
+            ItemUpdate::Replace(_) => plan.written_items(kind).any(|item| item.uri() == Some(uri)),
+            ItemUpdate::Remove => !plan
+                .structure()
+                .items_of(kind)
+                .any(|item| item.uri() == Some(uri)),
+        };
+        if !supported || !placed {
             return Err(Error::UnsupportedItem(kind));
         }
     }
