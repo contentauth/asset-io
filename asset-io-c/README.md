@@ -22,13 +22,18 @@ cargo build --locked -p asset-io-c --features jpeg,png
 cargo build --locked -p asset-io-c --features all-formats,xmp,exif
 ```
 
-The `jpeg`, `png`, `bmff`, `riff`, `svg`, `pdf`, `tiff`, `c2pa`, `gif`, `id3`,
+The `jpeg`, `png`, `bmff`, `riff`, `svg`, `pdf`, `tiff`, `c2pa`, `gif`, `id3`, `zip`,
 `all-formats`, `xmp`, `exif`, `memory-mapped`, `flate` and `brotli`
 (transfer-encoding decoders) features forward to the `asset-io` features of the
 same name. Inspector features compile core functionality; inspector-specific
 methods are not currently exported. Query the registry rather than assuming
 feature presence. A library built without container features can construct
 registries but cannot parse any format.
+
+The ZIP handler supports manifest read/write/patch through the existing ABI.
+ZIP collection-hash range accessors are currently Rust-only; ordinary data/box
+hash geometry is not the ZIP binding. OPC content-type declarations remain the
+caller's responsibility.
 
 `include/asset_io.h` is checked in and usable without Rust tooling by consumers.
 `build.rs` uses pinned cbindgen 0.29.2 and verifies that the header matches source;

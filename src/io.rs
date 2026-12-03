@@ -39,6 +39,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// What a suspended reader is waiting for, and the buffer it will be given.
 #[derive(Default)]
 pub(super) struct Slot {
+    pub(super) yielded: bool,
     /// `(offset, minimum length, window length)` of the outstanding request.
     pub(super) request: Option<(u64, usize, usize)>,
     /// The window's buffer while the reader is suspended, so the caller can fill it
@@ -72,6 +73,27 @@ pub struct Io {
 }
 
 impl Io {
+    /// Cooperatively return control without requesting bytes.
+    ///
+    /// Use between bounded batches of CPU-only work. Caller-driven tasks report
+    /// [`Progress::Yield`](crate::task::Progress::Yield); async drivers schedule
+    /// another poll, and blocking drivers simply continue.
+    pub async fn yield_now(&self) {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                self.link.lock().yielded = false;
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                self.link.lock().yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
     pub(super) fn new(total: u64, link: Arc<Link>) -> Self {
         Self {
             link,

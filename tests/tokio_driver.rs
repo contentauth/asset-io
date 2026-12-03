@@ -33,6 +33,26 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
 };
 
+#[cfg(all(feature = "zip", feature = "tokio"))]
+#[tokio::test(flavor = "current_thread")]
+async fn ready_zip_memory_reads_still_allow_other_tasks_to_run() {
+    let bytes = include_bytes!("fixtures/zip_reference.zip");
+    let ran = std::cell::Cell::new(false);
+    let parse = async {
+        let task = Task::new(bytes.len() as u64, |io| {
+            asset_io::containers::zip::handler().parse_async(io)
+        });
+        asset_io::tokio::run(task, &mut Cursor::new(bytes))
+            .await
+            .unwrap();
+        assert!(ran.get());
+    };
+    let peer = async {
+        ran.set(true);
+    };
+    tokio::join!(biased; parse, peer);
+}
+
 fn fixture(name: &str) -> Option<PathBuf> {
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     p.push("tests/fixtures");
@@ -54,6 +74,7 @@ async fn drive<T>(mut task: Task<'_, T>, file: &mut File) -> Result<T> {
         match task.resume()? {
             Progress::Read(req) => serve(file, req).await?,
             Progress::Done(v) => return Ok(v),
+            Progress::Yield => tokio::task::yield_now().await,
             _ => unreachable!(),
         }
     }

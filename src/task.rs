@@ -94,9 +94,10 @@ impl<'f, T> Task<'f, T> {
         }
     }
 
-    /// Run until the task needs bytes it does not have, or finishes.
+    /// Run until the task needs bytes, cooperatively yields, or finishes.
     ///
     /// On [`Progress::Read`], fill the request's buffer and call `resume` again.
+    /// On [`Progress::Yield`], schedule another call without supplying bytes.
     /// An error is final. Calling `resume` after the task has finished is an
     /// error.
     pub fn resume(&mut self) -> Result<Progress<'_, T>> {
@@ -111,6 +112,7 @@ impl<'f, T> Task<'f, T> {
             }
             Poll::Pending => match ReadRequest::take(&self.link) {
                 Some(req) => Ok(Progress::Read(req)),
+                None if std::mem::take(&mut self.link.lock().yielded) => Ok(Progress::Yield),
                 None => {
                     self.finished = true;
                     Err(Error::InvalidFormat(
@@ -130,6 +132,7 @@ impl<'f, T> Task<'f, T> {
         loop {
             match self.resume()? {
                 Progress::Read(req) => pos = Some(req.fill_from(src, pos)?),
+                Progress::Yield => {}
                 Progress::Done(v) => return Ok(v),
             }
         }
@@ -155,6 +158,9 @@ where
         match fut.as_mut().poll(&mut cx) {
             Poll::Ready(done) => return done,
             Poll::Pending => {
+                if std::mem::take(&mut link.lock().yielded) {
+                    continue;
+                }
                 let Some(req) = ReadRequest::take(&link) else {
                     return Err(Error::InvalidFormat(
                         "task suspended on something other than a read".into(),
@@ -170,6 +176,9 @@ where
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum Progress<'a, T> {
+    /// A bounded batch of work finished. Schedule another resume; no bytes are
+    /// needed. Async callers should yield to their executor before resuming.
+    Yield,
     /// The task needs bytes; supply them and resume.
     Read(ReadRequest<'a>),
     /// The task finished with this result.
@@ -327,6 +336,7 @@ mod tests {
                     req.fill(&mut src).unwrap();
                 }
                 Progress::Done(v) => return (v, requests),
+                Progress::Yield => {}
             }
         }
     }
@@ -413,7 +423,7 @@ mod tests {
         });
         match task.resume().unwrap() {
             Progress::Read(mut req) => req.buffer().extend_from_slice(&[1, 2, 3]),
-            Progress::Done(_) => panic!("expected a request"),
+            Progress::Done(_) | Progress::Yield => panic!("expected a request"),
         }
         let Err(Error::Io(e)) = task.resume() else {
             panic!("expected an I/O error");
@@ -573,6 +583,7 @@ mod tests {
                     assert_eq!(b, [(5_000 % 256) as u8, 137, 138, 139]);
                     break;
                 }
+                Progress::Yield => {}
             }
         }
         assert!(cap >= 4096);
@@ -593,5 +604,26 @@ mod tests {
             Ok(())
         });
         assert!(task.resume().is_err());
+    }
+
+    #[test]
+    fn cooperative_yields_need_no_source_bytes() {
+        let mut task = Task::new(0, |io| async move {
+            io.yield_now().await;
+            io.yield_now().await;
+            Ok(42)
+        });
+        assert!(matches!(task.resume().unwrap(), Progress::Yield));
+        assert!(matches!(task.resume().unwrap(), Progress::Yield));
+        assert!(matches!(task.resume().unwrap(), Progress::Done(42)));
+        assert!(task.resume().is_err());
+        assert_eq!(
+            block_on(0, &mut Cursor::new([]), |io| async move {
+                io.yield_now().await;
+                Ok(42)
+            })
+            .unwrap(),
+            42
+        );
     }
 }

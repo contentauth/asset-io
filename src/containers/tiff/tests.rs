@@ -177,6 +177,7 @@ fn drive<T>(mut task: Task<'_, T>, bytes: &[u8]) -> T {
                 buffer.extend_from_slice(&bytes[at..end]);
             }
             Progress::Done(result) => return result,
+            Progress::Yield => {}
         }
     }
 }

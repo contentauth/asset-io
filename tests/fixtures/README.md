@@ -34,6 +34,14 @@ used under that repository's MIT OR Apache-2.0 license. It exercises the TIFF
 handler's real multi-page metadata lifecycle in addition to synthetic classic
 TIFF, BigTIFF, and DNG cases.
 
+## ZIP Reference Fixture
+
+`zip_reference.zip` is the unmodified `sdk/tests/fixtures/sample1.zip` from
+[contentauth/c2pa-rs at 02d97399cb0946a9aa6f389dc37aa34bc5a9903f](https://github.com/contentauth/c2pa-rs/blob/02d97399cb0946a9aa6f389dc37aa34bc5a9903f/sdk/tests/fixtures/sample1.zip),
+used under that repository's MIT OR Apache-2.0 license. Tests compare collection
+hash geometry against the exact entry and central-directory ranges asserted by
+c2pa-rs, and run the shared metadata lifecycle conformance checks.
+
 ## Extended Fixtures (Optional)
 
 For more comprehensive testing, you can use a larger fixture set by setting the `JUMBF_TEST_FIXTURES` environment variable to point to an extended directory:
