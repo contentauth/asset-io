@@ -45,6 +45,26 @@
 
 
 /**
+ * `asset_io_op_step`: supply source bytes (see `asset_io_op_read_request`).
+ */
+#define ASSET_IO_EVENT_READ 1
+
+/**
+ * `asset_io_op_step`: consume output bytes (see `asset_io_op_write_data`).
+ */
+#define ASSET_IO_EVENT_WRITE 2
+
+/**
+ * `asset_io_op_step`: no I/O needed; step again when convenient.
+ */
+#define ASSET_IO_EVENT_YIELD 3
+
+/**
+ * `asset_io_op_step`: finished; take the result, if any.
+ */
+#define ASSET_IO_EVENT_DONE 4
+
+/**
  * Opaque parsed asset, retaining its source.
  */
 typedef struct AssetIoAsset AssetIoAsset;
@@ -53,6 +73,12 @@ typedef struct AssetIoAsset AssetIoAsset;
  * Opaque owned bytes (also used for UTF-8 JSON, without a terminating NUL).
  */
 typedef struct AssetIoBuffer AssetIoBuffer;
+
+/**
+ * Opaque caller-driven operation: parsing, reading, planning, writing or
+ * patching, with every byte of I/O done by the caller (see README).
+ */
+typedef struct AssetIoOp AssetIoOp;
 
 /**
  * Opaque registry of formats compiled into this library.
@@ -65,7 +91,8 @@ typedef struct AssetIoRegistry AssetIoRegistry;
 typedef struct AssetIoStructure AssetIoStructure;
 
 /**
- * Opaque update builder. Defaults to keeping all metadata.
+ * Opaque update builder. Defaults to keeping all metadata. Operations share it
+ * until they finish planning; changing it meanwhile fails with `InUse`.
  */
 typedef struct AssetIoUpdates AssetIoUpdates;
 
@@ -226,6 +253,118 @@ int32_t asset_io_write_stream(struct AssetIoAsset *asset,
                               struct AssetIoUpdates *updates,
                               AssetIoChunk chunk,
                               void *context);
+
+/**
+ * Parse a source of `size` bytes, with every read done by the caller. NULL
+ * format detects. Result: `asset_io_op_take_structure`.
+ */
+ASSET_IO_API extern
+struct AssetIoOp *asset_io_op_parse(struct AssetIoRegistry *registry,
+                                    const char *format,
+                                    uint64_t size);
+
+/**
+ * Read an item by declaration-order index; decoded as for `asset_io_item_bytes`.
+ * Result: `asset_io_op_take_buffer`.
+ */
+ASSET_IO_API extern
+struct AssetIoOp *asset_io_op_item_bytes(struct AssetIoStructure *structure,
+                                         size_t index,
+                                         uint32_t decoded);
+
+/**
+ * Read the logical C2PA manifest store, as `asset_io_metadata_bytes` kind 2.
+ * Result: `asset_io_op_take_buffer` (NotFound when absent).
+ */
+ASSET_IO_API extern struct AssetIoOp *asset_io_op_c2pa_store(struct AssetIoStructure *structure);
+
+/**
+ * Plan the output of `updates`, reading the source as needed.
+ * Result: `asset_io_op_take_structure` (the planned output).
+ */
+ASSET_IO_API extern
+struct AssetIoOp *asset_io_op_plan(struct AssetIoStructure *structure,
+                                   struct AssetIoUpdates *updates);
+
+/**
+ * Write the asset with `updates` applied: READ events ask for source bytes,
+ * WRITE events give the output in order from offset 0, tagged with its segment
+ * and role. Result: `asset_io_op_take_structure` (the output).
+ */
+ASSET_IO_API extern
+struct AssetIoOp *asset_io_op_write(struct AssetIoStructure *structure,
+                                    struct AssetIoUpdates *updates);
+
+/**
+ * Fill the C2PA store's placeholder in place with the whole `store` (copied):
+ * READ events ask for bytes of the asset, WRITE events give bytes to write at
+ * absolute offsets of the same asset, tagged with the segment and role of
+ * their first byte. Fails, before any WRITE, if the store does not fit
+ * exactly. No result.
+ */
+ASSET_IO_API extern
+struct AssetIoOp *asset_io_op_patch_c2pa(struct AssetIoStructure *structure,
+                                         const uint8_t *store,
+                                         size_t len);
+
+/**
+ * Advance an operation. Returns an ASSET_IO_EVENT_* value, or -1 on error.
+ * Errors are final, except stepping with a read still pending.
+ */
+ASSET_IO_API extern int32_t asset_io_op_step(struct AssetIoOp *op);
+
+/**
+ * The pending read: offset, fewest bytes the operation can go on with, and most
+ * it wants. Output pointers may be NULL.
+ */
+ASSET_IO_API extern
+int32_t asset_io_op_read_request(struct AssetIoOp *op,
+                                 uint64_t *offset,
+                                 size_t *min_len,
+                                 size_t *max_len);
+
+/**
+ * Borrow the pending read's buffer, `*capacity` bytes, to fill in place, then
+ * call `asset_io_op_read_commit`. Valid until the commit or the next step.
+ */
+ASSET_IO_API extern uint8_t *asset_io_op_read_buffer(struct AssetIoOp *op, size_t *capacity);
+
+/**
+ * Complete the pending read with the first `len` bytes of its buffer. Fewer
+ * than the minimum is an unexpected end of the source.
+ */
+ASSET_IO_API extern int32_t asset_io_op_read_commit(struct AssetIoOp *op, size_t len);
+
+/**
+ * Complete the pending read by copying `len` bytes from `data`.
+ */
+ASSET_IO_API extern
+int32_t asset_io_op_read_supply(struct AssetIoOp *op,
+                                const uint8_t *data,
+                                size_t len);
+
+/**
+ * The current WRITE event's bytes, borrowed until the next step: `*len` bytes
+ * at absolute `*offset`, in segment `*segment` with `*role` (0=header,
+ * 1=payload, 2=trailer; all ones if unknown). Output pointers other than
+ * `len` may be NULL.
+ */
+ASSET_IO_API extern
+const uint8_t *asset_io_op_write_data(struct AssetIoOp *op,
+                                      size_t *len,
+                                      uint64_t *offset,
+                                      size_t *segment,
+                                      uint32_t *role);
+
+/**
+ * Take a finished parse, plan or write's structure, once.
+ */
+ASSET_IO_API extern struct AssetIoStructure *asset_io_op_take_structure(struct AssetIoOp *op);
+
+/**
+ * Take a finished read's bytes, once. NotFound if the metadata is absent.
+ */
+ASSET_IO_API extern struct AssetIoBuffer *asset_io_op_take_buffer(struct AssetIoOp *op);
 
 /**
  * Borrow buffer storage until free. out_len is required and zeroed on handle failure.

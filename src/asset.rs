@@ -24,6 +24,7 @@ use crate::{
     embedded::{EmbeddedAsset, ScanLimits},
     error::{Error, Result},
     item::Item,
+    patch::Patch,
     plan::WritePlan,
     range::ByteRange,
     registry::HandlerRegistry,
@@ -178,6 +179,17 @@ impl<S> Asset<S> {
     /// Execute the returned plan without I/O traits using [`WritePlan::start`].
     pub fn write_plan_task<'f, 'a: 'f>(&'f self, updates: &'a Updates) -> Task<'f, WritePlan<'a>> {
         self.structure.write_plan_task(updates)
+    }
+
+    /// Compute the in-place patch that fills the C2PA store's placeholder
+    /// with `store`, without accessing the held source; see
+    /// [`Structure::c2pa_store_patch_async`]. Write the result's
+    /// [`chunks`](Patch::chunks) to the asset, or [`apply`](Patch::apply) it.
+    pub fn c2pa_store_patch_task<'a>(&'a self, store: &'a [u8]) -> Task<'a, Patch<'a>> {
+        let structure = &self.structure;
+        Task::new(structure.total_size(), move |mut io| async move {
+            structure.c2pa_store_patch_async(&mut io, store).await
+        })
     }
 
     fn src(&self) -> Result<MutexGuard<'_, S>> {

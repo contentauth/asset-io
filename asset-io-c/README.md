@@ -133,7 +133,73 @@ are what a hash covers; `decoded=1` gives the content with the item's `transfer`
 undone),
 logical XMP/C2PA store extraction, JUMBF UUID extraction, XMP/C2PA keep/set/remove,
 remove-all, BMFF update-manifest hint, output planning,
-memory writing and tagged streaming writing.
+memory writing, tagged streaming writing, and caller-driven operations for
+parsing, reading, planning, writing and C2PA patching.
+
+## Caller-driven operations
+
+The `asset_io_op_*` functions run an operation with every byte of I/O done by
+the caller, and no callbacks. The library never calls back into the
+application, so reads can be serviced from any I/O model: a blocking `pread`, an
+awaited network range request, or bytes already in memory.
+
+Create an operation from a registry or a structure. A structure is the
+source-free form of an asset. Take one from `asset_io_asset_structure` or from a
+finished parse operation.
+
+| Function | Reads | Writes | Result |
+|---|---|---|---|
+| `asset_io_op_parse(registry, format, size)` | source | — | structure |
+| `asset_io_op_item_bytes(structure, index, decoded)` | source | — | buffer |
+| `asset_io_op_c2pa_store(structure)` | source | — | buffer, or `NotFound` |
+| `asset_io_op_plan(structure, updates)` | source | — | planned structure |
+| `asset_io_op_write(structure, updates)` | source | output, from offset 0 | output structure |
+| `asset_io_op_patch_c2pa(structure, store, len)` | asset | same asset, at absolute offsets | — |
+
+Then call `asset_io_op_step` until it returns `ASSET_IO_EVENT_DONE` or -1:
+
+```c
+for (;;) {
+    int event = asset_io_op_step(op);
+    if (event == ASSET_IO_EVENT_READ) {
+        uint64_t offset; size_t min, max, capacity;
+        asset_io_op_read_request(op, &offset, &min, &max);
+        uint8_t *buf = asset_io_op_read_buffer(op, &capacity);  /* capacity == max */
+        size_t n = read_at(source, offset, buf, max);           /* your I/O */
+        asset_io_op_read_commit(op, n);
+    } else if (event == ASSET_IO_EVENT_WRITE) {
+        size_t len, segment; uint64_t offset; uint32_t role;
+        const uint8_t *data = asset_io_op_write_data(op, &len, &offset, &segment, &role);
+        write_at(output, offset, data, len);                    /* and hash it */
+    } else if (event == ASSET_IO_EVENT_DONE) {
+        break;
+    } else if (event != ASSET_IO_EVENT_YIELD) {
+        /* -1: read asset_io_last_error() */
+        break;
+    }
+}
+asset_io_free(op);
+```
+
+- **READ:** supply at least `min` and at most `max` bytes from `offset`, either
+  by filling the borrowed buffer and committing, or by copying with
+  `asset_io_op_read_supply`. Fewer than `min` is an unexpected end of the
+  source. Stepping with a read pending fails and leaves the read pending.
+- **WRITE:** the bytes are borrowed until the next step. Each event lies in one
+  segment and role; offsets and tags match `asset_io_write_stream`. A patch's
+  writes are at absolute offsets of the asset being patched, with the segment
+  and role of their first byte. A patch makes all its reads before its first
+  write, and a store of the wrong size fails before any write.
+- **YIELD:** no I/O is needed; step again when convenient.
+- **DONE:** take the result once with `asset_io_op_take_structure` or
+  `asset_io_op_take_buffer`. Stepping again returns DONE.
+
+Errors are final, except stepping with a read pending. Free an operation at any
+time to cancel it. An operation keeps its own references to the registry,
+structure, updates and patch data, so those handles can be freed while it runs.
+It shares the updates until planning finishes; changing them before then fails
+with `InUse`. An operation may move between threads but must be used by one
+thread at a time; concurrent use fails rather than racing.
 
 `asset_io_structure_json` returns UTF-8 JSON, **not NUL terminated**. Copy the bytes
 or parse with a length-aware JSON API. Schema version `schema: 1` contains:

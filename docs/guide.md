@@ -448,8 +448,9 @@ borrows for custom Rust drivers.
 
 An application in another language can implement its own request loop or expose
 it through opaque operation handles: it may service reads synchronously or await
-its own I/O, without a Rust executor. The current C ABI offers synchronous
-read-at callbacks; caller-driven C operation handles are not yet exported.
+its own I/O, without a Rust executor. The C ABI does both: read-at callbacks,
+and caller-driven operation handles (`asset_io_op_*`; see the
+[C bindings](../asset-io-c/README.md#caller-driven-operations)).
 
 Writes run the same way: `WritePlan::start` (`asset_io::plan`) returns an
 `Execution` (`asset_io::execute`) whose `step` yields `Action::Read`,
@@ -459,6 +460,34 @@ coalescing, so every driver behaves like the blocking `execute`.
 The `*_async` methods (`parse_async`, `c2pa_store_async`, `read_item_async`,
 `read_content_async`) compose parsing,
 store lookup and your own work into a single task.
+
+### Operations that borrow nothing
+
+Tasks, plans and executions normally borrow their structure and updates, which
+keeps them zero-copy. To keep one across calls, in another language or a
+scheduler that needs `'static` work, use the owned forms:
+
+- `Arc<Structure>::write_plan_task_owned(Arc<Updates>)` shares the structure and
+  updates and returns a `WritePlan<'static>`. Its metadata is copied out of the
+  updates; media never is. `WritePlan::into_owned` does the same for any plan.
+- `WritePlan::into_execution` returns an `OwnedExecution`. After each `step`,
+  its `read_buffer` and `write_data` give the action's bytes until the next
+  step, so no borrow is held between steps.
+- `ReadRequest::into_owned` detaches a task's read so it can be filled later.
+  Drop it before resuming the task.
+
+### Patching without a source
+
+`asset_io::patch::Patch` describes an in-place patch as writes at absolute
+offsets. `Structure::patch_async`, `patch_exact_async` and
+`c2pa_store_patch_async` compute one through an `Io`, reading only what the
+container needs. For example, PNG reads the patched chunk to recompute its CRC,
+and BMFF and PDF read earlier stores. JPEG and SVG read nothing.
+`asset.c2pa_store_patch_task(&store)` is the task form. Write the result's
+`chunks()` yourself or `apply` it to a stream. Zero-fill is described by length
+and served from a static buffer, so a patch never allocates the size of its
+placeholder. The blocking `patch`, `patch_exact` and `patch_c2pa_store` are
+these, applied to a stream.
 
 ## Safety
 

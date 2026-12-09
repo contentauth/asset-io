@@ -287,6 +287,167 @@ fn open_uses_the_builtins_and_open_with_the_given_registry() {
 }
 
 #[test]
+fn owned_plans_and_executions_run_on_another_thread_like_a_blocking_write() {
+    let input = PNG;
+    let structure = Arc::new(
+        Structure::parse(&HandlerRegistry::builtin(), &mut Cursor::new(input), None).unwrap(),
+    );
+    let updates = Arc::new(Updates::new().set_c2pa(c2pa_store(&[&[7; 64]])));
+    let mut expected = Vec::new();
+    structure
+        .write(
+            &mut Cursor::new(input),
+            &mut expected,
+            &updates,
+            &mut NullSink,
+        )
+        .unwrap();
+
+    let task = Arc::clone(&structure).write_plan_task_owned(Arc::clone(&updates));
+    let (output, seen, total) = std::thread::spawn(move || {
+        let plan = drive(task, input).unwrap();
+        let mut execution = plan.into_execution().with_buffer_len(4096);
+        let (mut output, mut seen) = (Vec::new(), 0usize);
+        // Each action is taken as plain data, then serviced through the
+        // execution's accessors, with no borrow held between steps.
+        enum Next {
+            Read(u64),
+            Write,
+            Done,
+        }
+        loop {
+            let mut sink = |chunk: Chunk<'_>| {
+                seen += chunk.data.len();
+                Ok(())
+            };
+            let next = match execution.step(&mut sink).unwrap() {
+                Action::Read { offset, .. } => Next::Read(offset),
+                Action::Write(_) => Next::Write,
+                Action::Done => Next::Done,
+                _ => unreachable!("unknown execution action"),
+            };
+            match next {
+                Next::Read(offset) => {
+                    assert!(execution.write_data().is_none());
+                    let buf = execution.read_buffer().unwrap();
+                    let start = offset as usize;
+                    buf.copy_from_slice(&input[start..start + buf.len()]);
+                }
+                Next::Write => output.extend_from_slice(execution.write_data().unwrap()),
+                Next::Done => break,
+            }
+        }
+        (output, seen, execution.structure().total_size())
+    })
+    .join()
+    .unwrap();
+    assert_eq!(output, expected);
+    assert_eq!(seen, expected.len());
+    assert_eq!(total, expected.len() as u64);
+    // The task released its share of the updates when it finished.
+    assert_eq!(Arc::strong_count(&updates), 1);
+}
+
+#[test]
+fn an_owned_read_request_is_filled_after_the_borrow_ends() {
+    let resume_with = |fill: bool| {
+        let mut task = Asset::open_task(JPEG.len() as u64, None);
+        let held = match task.resume().unwrap() {
+            Progress::Read(req) => {
+                let mut held = req.into_owned();
+                if fill {
+                    let start = held.offset() as usize;
+                    let end = (start + held.window_len()).min(JPEG.len());
+                    held.buffer().extend_from_slice(&JPEG[start..end]);
+                }
+                held
+            }
+            _ => unreachable!("parsing starts with a read"),
+        };
+        if fill {
+            drop(held);
+            drive(task, JPEG).map(|asset| asset.total_size())
+        } else {
+            // Resuming while the request is still held gives the task no bytes.
+            let result = task.resume().map(|_| 0);
+            drop(held);
+            result
+        }
+    };
+    assert_eq!(resume_with(true).unwrap(), JPEG.len() as u64);
+    assert!(matches!(
+        resume_with(false),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
+}
+
+#[test]
+fn c2pa_patches_are_computed_without_a_source_and_match_the_blocking_patch() {
+    for (format, input) in [("jpg", JPEG), ("png", PNG), ("svg", SVG)] {
+        let placeholder = c2pa_store(&[&[0; 64]]);
+        let signed = c2pa_store(&[&[7; 64]]);
+        let mut written = Vec::new();
+        let structure = Asset::open(Cursor::new(input), Some(format))
+            .unwrap()
+            .write(
+                &mut written,
+                &Updates::new().set_c2pa(placeholder),
+                &mut NullSink,
+            )
+            .unwrap();
+        let asset = Asset::from_structure(structure);
+
+        let mut task = asset.c2pa_store_patch_task(&signed);
+        let ready = match task.resume().unwrap() {
+            Progress::Done(patch) => Some(patch),
+            Progress::Read(_) => None,
+            _ => unreachable!("unknown task progress"),
+        };
+        drop(task);
+        let patch = match ready {
+            // Nothing to repair: the patch needs no bytes of the asset.
+            Some(patch) => {
+                assert_ne!(format, "png");
+                patch
+            }
+            // PNG reads its chunk to recompute the CRC over the new payload.
+            None => {
+                assert_eq!(format, "png");
+                drive(asset.c2pa_store_patch_task(&signed), &written).unwrap()
+            }
+        };
+        assert!(!patch.is_empty());
+
+        let mut via_patch = written.clone();
+        for (offset, data) in patch.chunks() {
+            let at = offset as usize;
+            via_patch[at..at + data.len()].copy_from_slice(data);
+        }
+        let mut blocking = Cursor::new(written.clone());
+        asset
+            .structure()
+            .patch_c2pa_store(&mut blocking, &signed)
+            .unwrap();
+        assert_eq!(via_patch, *blocking.get_ref(), "{format}");
+        assert_eq!(
+            Asset::open(Cursor::new(&via_patch), Some(format))
+                .unwrap()
+                .c2pa_store()
+                .unwrap(),
+            Some(signed.clone()),
+            "{format}"
+        );
+
+        // Owned patches outlive the store they were made from.
+        let owned = patch.into_owned();
+        drop(signed);
+        let mut applied = Cursor::new(written);
+        owned.apply(&mut applied).unwrap();
+        assert_eq!(applied.into_inner(), via_patch, "{format}");
+    }
+}
+
+#[test]
 fn shared_assets_drive_tasks_in_parallel_and_reject_concurrent_blocking_calls() {
     fn assert_sync<T: Sync>() {}
     assert_sync::<Asset>();

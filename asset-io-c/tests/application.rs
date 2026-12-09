@@ -515,3 +515,303 @@ fn item_bytes_are_stored_or_content() {
     assert_ne!(bytes(stored.0), store, "stored as base64 text");
     assert_eq!(bytes(content.0), store);
 }
+
+/// A write event: absolute offset, segment, role and bytes.
+type Event = (u64, usize, u32, Vec<u8>);
+
+/// Drive `op` as a foreign caller would: answer reads from `source`, alternating
+/// between filling the borrowed buffer and copying in, and record writes.
+/// Returns the final event (DONE, or -1) and the writes.
+fn drive(op: *mut AssetIoOp, source: &[u8]) -> (i32, Vec<Event>) {
+    let mut writes = Vec::new();
+    let mut borrow = true;
+    loop {
+        match asset_io_op_step(op) {
+            ASSET_IO_EVENT_READ => {
+                let (mut offset, mut min, mut max) = (0u64, 0usize, 0usize);
+                assert_eq!(
+                    asset_io_op_read_request(op, &mut offset, &mut min, &mut max),
+                    0
+                );
+                assert!(min <= max);
+                let start = (offset as usize).min(source.len());
+                let data = &source[start..(start + max).min(source.len())];
+                if borrow {
+                    let mut capacity = 0;
+                    let buf = asset_io_op_read_buffer(op, &mut capacity);
+                    assert!(!buf.is_null(), "{}", error());
+                    assert_eq!(capacity, max);
+                    unsafe { ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len()) };
+                    assert_eq!(asset_io_op_read_commit(op, data.len()), 0, "{}", error());
+                } else {
+                    assert_eq!(
+                        asset_io_op_read_supply(op, data.as_ptr(), data.len()),
+                        0,
+                        "{}",
+                        error()
+                    );
+                }
+                borrow = !borrow;
+            }
+            ASSET_IO_EVENT_WRITE => {
+                let (mut len, mut offset, mut segment, mut role) = (0, 0, 0, 0);
+                let data =
+                    asset_io_op_write_data(op, &mut len, &mut offset, &mut segment, &mut role);
+                assert!(!data.is_null(), "{}", error());
+                let data = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+                writes.push((offset, segment, role, data));
+            }
+            ASSET_IO_EVENT_YIELD => {}
+            event => return (event, writes),
+        }
+    }
+}
+
+fn finished(op: &Handle<AssetIoOp>, source: &[u8]) -> Vec<Event> {
+    let (event, writes) = drive(op.0, source);
+    assert_eq!(event, ASSET_IO_EVENT_DONE, "{}", error());
+    writes
+}
+
+fn structure_json(s: *mut AssetIoStructure) -> serde_json::Value {
+    let json = owned(asset_io_structure_json(s));
+    serde_json::from_slice(&bytes(json.0)).unwrap()
+}
+
+extern "C" fn record(
+    ctx: *mut c_void,
+    segment: usize,
+    role: u32,
+    offset: u64,
+    data: *const u8,
+    len: usize,
+) -> i32 {
+    let events = unsafe { &mut *ctx.cast::<Vec<Event>>() };
+    let data = unsafe { std::slice::from_raw_parts(data, len) }.to_vec();
+    events.push((offset, segment, role, data));
+    0
+}
+
+/// Concatenate sequential writes, checking they start at zero with no gaps.
+fn sequential(writes: &[Event]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (offset, _, _, data) in writes {
+        assert_eq!(*offset, out.len() as u64);
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+#[test]
+fn caller_driven_operations_match_the_callback_api() {
+    let r = registry();
+    for input in fixtures() {
+        let format = format_for(input);
+        let format_ptr = format.as_ref().map_or(ptr::null(), |f| f.as_ptr());
+        let a = parse(&r, input);
+
+        let parse_op = owned(asset_io_op_parse(r.0, format_ptr, input.len() as u64));
+        assert!(finished(&parse_op, input).is_empty());
+        let s = owned(asset_io_op_take_structure(parse_op.0));
+        assert_eq!(structure_json(s.0), inspect(a.0));
+        // A result is taken once.
+        assert!(asset_io_op_take_structure(parse_op.0).is_null());
+
+        let u = owned(asset_io_updates_new());
+        assert_eq!(
+            asset_io_updates_metadata(u.0, 1, 1, b"<xmp/>".as_ptr(), 6),
+            0
+        );
+        let store = c2pa_store(&[&[1; 32]]);
+        assert_eq!(
+            asset_io_updates_metadata(u.0, 2, 1, store.as_ptr(), store.len()),
+            0
+        );
+
+        let plan_op = owned(asset_io_op_plan(s.0, u.0));
+        assert!(finished(&plan_op, input).is_empty());
+        let planned = owned(asset_io_op_take_structure(plan_op.0));
+        let callback_plan = owned(asset_io_plan(a.0, u.0));
+        assert_eq!(structure_json(planned.0), structure_json(callback_plan.0));
+
+        let write_op = owned(asset_io_op_write(s.0, u.0));
+        let writes = finished(&write_op, input);
+        let mut expected: Vec<Event> = Vec::new();
+        let ctx = (&mut expected as *mut Vec<Event>).cast();
+        assert_eq!(asset_io_write_stream(a.0, u.0, Some(record), ctx), 0);
+        // The same bytes, split and tagged as the callback sees them.
+        assert_eq!(writes, expected);
+        let output = sequential(&writes);
+        let written = owned(asset_io_op_take_structure(write_op.0));
+        let reparsed = parse(&r, &output);
+        assert_eq!(structure_json(written.0), inspect(reparsed.0));
+
+        let store_op = owned(asset_io_op_c2pa_store(written.0));
+        assert!(finished(&store_op, &output).is_empty());
+        assert_eq!(bytes(owned(asset_io_op_take_buffer(store_op.0)).0), store);
+
+        let items = inspect(reparsed.0)["items"].as_array().unwrap().clone();
+        let xmp = items.iter().position(|i| i["kind"] == "xmp").unwrap();
+        let item_op = owned(asset_io_op_item_bytes(written.0, xmp, 1));
+        finished(&item_op, &output);
+        assert_eq!(
+            bytes(owned(asset_io_op_take_buffer(item_op.0)).0),
+            bytes(owned(asset_io_item_bytes(reparsed.0, xmp, 1)).0)
+        );
+
+        // The source parse has no C2PA store.
+        let none_op = owned(asset_io_op_c2pa_store(s.0));
+        finished(&none_op, input);
+        assert!(asset_io_op_take_buffer(none_op.0).is_null());
+        assert!(error().starts_with("NotFound"), "{}", error());
+    }
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn a_placeholder_is_patched_in_place_from_caller_driven_writes() {
+    let r = registry();
+    let input = &b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82"[..];
+    let s = {
+        let op = owned(asset_io_op_parse(r.0, ptr::null(), input.len() as u64));
+        finished(&op, input);
+        owned(asset_io_op_take_structure(op.0))
+    };
+    let placeholder = c2pa_store(&[&[0; 64]]);
+    let signed = c2pa_store(&[&[7; 64]]);
+    let u = owned(asset_io_updates_new());
+    assert_eq!(
+        asset_io_updates_metadata(u.0, 2, 1, placeholder.as_ptr(), placeholder.len()),
+        0
+    );
+    let write = owned(asset_io_op_write(s.0, u.0));
+    let output = sequential(&finished(&write, input));
+    let written = owned(asset_io_op_take_structure(write.0));
+
+    // A store of the wrong size fails before any write.
+    let short = owned(asset_io_op_patch_c2pa(
+        written.0,
+        signed.as_ptr(),
+        signed.len() - 1,
+    ));
+    let (event, writes) = drive(short.0, &output);
+    assert_eq!(event, -1);
+    assert!(writes.is_empty());
+    assert!(error().starts_with("InvalidFormat"), "{}", error());
+
+    let patch = owned(asset_io_op_patch_c2pa(
+        written.0,
+        signed.as_ptr(),
+        signed.len(),
+    ));
+    let writes = finished(&patch, &output);
+    // The store, then the chunk's CRC: both inside the store's chunk.
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].2, 1);
+    assert_eq!(writes[1].2, 2);
+    assert_eq!(writes[0].1, writes[1].1);
+    let mut patched_output = output.clone();
+    for (offset, _, _, data) in &writes {
+        let at = *offset as usize;
+        patched_output[at..at + data.len()].copy_from_slice(data);
+    }
+    let patched = parse(&r, &patched_output);
+    assert_eq!(
+        bytes(owned(asset_io_metadata_bytes(patched.0, 2)).0),
+        signed
+    );
+    // Byte for byte what the core's blocking patch writes, CRC included.
+    let mut expected = std::io::Cursor::new(output.clone());
+    asset_io::Asset::open(std::io::Cursor::new(&output), Some("png"))
+        .unwrap()
+        .structure()
+        .patch_c2pa_store(&mut expected, &signed)
+        .unwrap();
+    assert_eq!(patched_output, expected.into_inner());
+    assert_ne!(patched_output, output);
+}
+
+#[cfg(feature = "png")]
+#[test]
+fn operations_enforce_their_protocol() {
+    let r = registry();
+    let input = &b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82"[..];
+    let op = owned(asset_io_op_parse(r.0, ptr::null(), input.len() as u64));
+    // Nothing to read or write yet, and no result.
+    assert_eq!(asset_io_op_read_commit(op.0, 0), -1);
+    let mut len = 0;
+    assert!(asset_io_op_write_data(
+        op.0,
+        &mut len,
+        ptr::null_mut(),
+        ptr::null_mut(),
+        ptr::null_mut()
+    )
+    .is_null());
+    assert!(asset_io_op_take_structure(op.0).is_null());
+    assert!(error().contains("not finished"), "{}", error());
+
+    assert_eq!(asset_io_op_step(op.0), ASSET_IO_EVENT_READ);
+    // Stepping with a read pending is refused, and the read stays pending.
+    assert_eq!(asset_io_op_step(op.0), -1);
+    assert!(error().contains("pending read"), "{}", error());
+    let mut max = 0;
+    assert_eq!(
+        asset_io_op_read_request(op.0, ptr::null_mut(), ptr::null_mut(), &mut max),
+        0
+    );
+    // Committing without borrowing the buffer, or more than was asked, fails.
+    assert_eq!(asset_io_op_read_commit(op.0, 0), -1);
+    let too_much = vec![0u8; max + 1];
+    assert_eq!(
+        asset_io_op_read_supply(op.0, too_much.as_ptr(), too_much.len()),
+        -1
+    );
+    // A source that ends early fails the operation, for good.
+    assert_eq!(asset_io_op_read_supply(op.0, input.as_ptr(), 4), 0);
+    assert_eq!(asset_io_op_step(op.0), -1);
+    assert!(error().starts_with("Io"), "{}", error());
+    assert_eq!(asset_io_op_step(op.0), -1);
+    assert!(error().contains("already failed"), "{}", error());
+
+    // Updates shared by an operation cannot change until it has planned.
+    let s = {
+        let op = owned(asset_io_op_parse(r.0, ptr::null(), input.len() as u64));
+        finished(&op, input);
+        owned(asset_io_op_take_structure(op.0))
+    };
+    let u = owned(asset_io_updates_new());
+    let write = owned(asset_io_op_write(s.0, u.0));
+    assert_eq!(asset_io_updates_remove_all(u.0), -1);
+    assert!(error().starts_with("InUse"), "{}", error());
+    // Answer reads until planning has released the updates: the read pending
+    // then is the execution's, which must be filled exactly.
+    loop {
+        assert_eq!(
+            asset_io_op_step(write.0),
+            ASSET_IO_EVENT_READ,
+            "{}",
+            error()
+        );
+        if asset_io_updates_remove_all(u.0) == 0 {
+            break;
+        }
+        let (mut offset, mut max) = (0u64, 0usize);
+        asset_io_op_read_request(write.0, &mut offset, ptr::null_mut(), &mut max);
+        let start = offset as usize;
+        let data = &input[start..(start + max).min(input.len())];
+        assert_eq!(
+            asset_io_op_read_supply(write.0, data.as_ptr(), data.len()),
+            0
+        );
+    }
+    let (mut min, mut wanted) = (0, 0);
+    asset_io_op_read_request(write.0, ptr::null_mut(), &mut min, &mut wanted);
+    assert_eq!(min, wanted);
+    let mut capacity = 0;
+    assert!(!asset_io_op_read_buffer(write.0, &mut capacity).is_null());
+    assert_eq!(capacity, wanted);
+    assert_eq!(asset_io_op_read_commit(write.0, wanted - 1), -1);
+    assert!(error().starts_with("Io"), "{}", error());
+    assert_eq!(asset_io_op_step(write.0), -1);
+}

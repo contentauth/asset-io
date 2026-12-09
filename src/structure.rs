@@ -21,7 +21,7 @@ use std::{
 
 use crate::{
     error::{Error, Result},
-    handler::{ContainerHandler, ReadSeek, ReadWriteSeek},
+    handler::{ContainerHandler, ReadSeek},
     io::Io,
     item::{Extent, Item, ItemInfo, ItemKind},
     range::ByteRange,
@@ -716,18 +716,10 @@ impl Structure {
         store: &[u8],
     ) -> Result<C2paPatch<'_>> {
         let (item, data) = block_on(self.total_size, src, |mut io| async move {
-            self.c2pa_patch_async(&mut io, store).await
+            self.c2pa_patch_target_async(&mut io, store).await
         })?;
         let stored = item.transfer().encode(&data)?.into_owned();
-        // The container's refusal comes before a complaint about the length.
-        self.handler.check_patch(self, item, stored.len())?;
-        if stored.len() as u64 != item.len() {
-            return Err(Error::InvalidFormat(format!(
-                "replacement is {} bytes, the placeholder is {}",
-                stored.len(),
-                item.len()
-            )));
-        }
+        self.check_exact(item, stored.len())?;
         Ok(C2paPatch {
             structure: self,
             item,
@@ -735,9 +727,24 @@ impl Structure {
         })
     }
 
+    /// Refuse an exact patch of `item` with `len` stored bytes that the container
+    /// refuses or that does not fill the placeholder exactly.
+    pub(crate) fn check_exact(&self, item: &Item, len: usize) -> Result<()> {
+        // The container's refusal comes before a complaint about the length.
+        self.handler.check_patch(self, item, len)?;
+        if len as u64 != item.len() {
+            return Err(Error::InvalidFormat(format!(
+                "replacement is {} bytes, the placeholder is {}",
+                len,
+                item.len()
+            )));
+        }
+        Ok(())
+    }
+
     /// The item [`patch_c2pa_store`](Self::patch_c2pa_store) writes, and what it
     /// writes there.
-    async fn c2pa_patch_async<'s, 'd>(
+    pub(crate) async fn c2pa_patch_target_async<'s, 'd>(
         &'s self,
         io: &mut Io,
         store: &'d [u8],
@@ -1026,38 +1033,19 @@ impl Structure {
     /// zero-filled so the structure is unchanged. Container checksums that cover
     /// the patched payload (PNG CRC) are recomputed. `out` must contain the
     /// asset starting at offset 0.
+    ///
+    /// [`patch_async`](Self::patch_async) computes the same writes without
+    /// doing I/O.
     pub fn patch<W: Read + Write + Seek>(
         &self,
         out: &mut W,
         item: &Item,
         data: &[u8],
     ) -> Result<()> {
-        self.handler.check_patch(self, item, data.len())?;
-        let capacity = item.len();
-        if data.len() as u64 > capacity {
-            return Err(Error::LimitExceeded {
-                what: "patch exceeds payload capacity",
-                limit: capacity,
-            });
-        }
-        let mut rest = data;
-        for extent in item.extents() {
-            let take = (rest.len() as u64).min(extent.range.len()) as usize;
-            out.seek(SeekFrom::Start(extent.range.offset()))?;
-            out.write_all(&rest[..take])?;
-            write_zeros(out, extent.range.len() - take as u64)?;
-            rest = &rest[take..];
-        }
-        // Extents are in order; fix each segment's trailer once.
-        let mut last: Option<SegmentId> = None;
-        for extent in item.extents() {
-            if last != Some(extent.segment) {
-                last = Some(extent.segment);
-                self.fix_trailer(out, extent.segment)?;
-            }
-        }
-        out.flush()?;
-        Ok(())
+        block_on(self.total_size, out, |mut io| async move {
+            self.patch_async(&mut io, item, data).await
+        })?
+        .apply(out)
     }
 
     /// Write this asset to `out` with `updates` applied, delivering every output
@@ -1108,21 +1096,8 @@ impl Structure {
         data: &[u8],
     ) -> Result<()> {
         let stored = item.transfer().encode(data)?;
-        // The container's refusal comes before a complaint about the length.
-        self.handler.check_patch(self, item, stored.len())?;
-        if stored.len() as u64 != item.len() {
-            return Err(Error::InvalidFormat(format!(
-                "replacement is {} bytes, the placeholder is {}",
-                stored.len(),
-                item.len()
-            )));
-        }
+        self.check_exact(item, stored.len())?;
         self.patch(out, item, &stored)
-    }
-
-    fn fix_trailer<W: Read + Write + Seek>(&self, out: &mut W, id: SegmentId) -> Result<()> {
-        let out: &mut dyn ReadWriteSeek = out;
-        self.handler.fix_trailer(out, self, id)
     }
 }
 
@@ -1142,16 +1117,6 @@ impl C2paPatch<'_> {
     pub fn apply<W: Read + Write + Seek>(&self, out: &mut W) -> Result<()> {
         self.structure.patch(out, self.item, &self.stored)
     }
-}
-
-fn write_zeros<W: Write>(w: &mut W, mut n: u64) -> Result<()> {
-    static ZEROS: [u8; 4096] = [0; 4096];
-    while n > 0 {
-        let k = n.min(ZEROS.len() as u64) as usize;
-        w.write_all(&ZEROS[..k])?;
-        n -= k as u64;
-    }
-    Ok(())
 }
 
 /// Builds a [`Structure`], rejecting anything that would violate its invariants.

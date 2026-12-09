@@ -29,7 +29,7 @@ use std::{
 
 use crate::{
     error::{Error, Result},
-    execute::{Action, Execution},
+    execute::{Action, Execution, OwnedExecution},
     range::ByteRange,
     segment::{Role, Segment},
     sink::Sink,
@@ -177,6 +177,30 @@ pub enum Step<'a> {
 }
 
 impl Step<'_> {
+    /// The step with its data owned, borrowing nothing: borrowed
+    /// [`Put`](Step::Put) data is copied.
+    pub fn into_owned(self) -> Step<'static> {
+        match self {
+            Step::Copy { dest, role, src } => Step::Copy { dest, role, src },
+            Step::Put { dest, role, data } => Step::Put {
+                dest,
+                role,
+                data: Cow::Owned(data.into_owned()),
+            },
+            Step::Relocate {
+                dest,
+                role,
+                src,
+                rule,
+            } => Step::Relocate {
+                dest,
+                role,
+                src,
+                rule,
+            },
+        }
+    }
+
     /// The output segment this step writes to.
     pub fn dest(&self) -> SegmentId {
         match self {
@@ -316,6 +340,21 @@ impl<'a> WritePlan<'a> {
     /// The structure of the output, discarding the steps.
     pub fn into_structure(self) -> Structure {
         self.structure
+    }
+
+    /// The plan with its data owned, borrowing nothing from the
+    /// [`Updates`](crate::Updates) it was made from: the metadata the plan writes
+    /// is copied; media is never part of a plan and is not.
+    pub fn into_owned(self) -> WritePlan<'static> {
+        WritePlan {
+            structure: self.structure,
+            steps: self.steps.into_iter().map(Step::into_owned).collect(),
+        }
+    }
+
+    /// Start carrying the plan out, owning it; see [`OwnedExecution`].
+    pub fn into_execution(self) -> OwnedExecution<'a> {
+        OwnedExecution::new(self)
     }
 
     /// Where each step starts in the output, plus the end of the last one.
@@ -550,6 +589,25 @@ impl Structure {
             let plan = self.handler().write_plan_async(self, io, updates).await?;
             check_updates_placed(&plan, updates)?;
             Ok(plan)
+        })
+    }
+
+    /// [`write_plan_task`](Self::write_plan_task) for a task that borrows
+    /// nothing: it shares the structure and the updates, and its plan owns its
+    /// data. For a task held across calls, by another language or a scheduler
+    /// that needs `'static` work.
+    ///
+    /// The metadata the plan writes is copied out of `updates`; see
+    /// [`WritePlan::into_owned`]. The task holds its references to `updates`
+    /// until it finishes.
+    pub fn write_plan_task_owned(
+        self: Arc<Self>,
+        updates: Arc<crate::Updates>,
+    ) -> Task<'static, WritePlan<'static>> {
+        Task::new(self.total_size(), move |io| async move {
+            let plan = self.handler().write_plan_async(&self, io, &updates).await?;
+            check_updates_placed(&plan, &updates)?;
+            Ok(plan.into_owned())
         })
     }
 }
