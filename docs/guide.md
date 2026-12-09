@@ -63,10 +63,21 @@ here; interpreting it does not.
 
 ## Opening assets
 
-`Asset` pairs a `Structure` with the stream it was parsed from, so its reads,
-writes and patches need no source argument. It dereferences to its `Structure`.
-Its source may be owned (`File`) or borrowed (`&mut File`), and must not change
-while the structure is in use.
+`Asset<S>` pairs a `Structure` with an optional source and dereferences to its
+`Structure`. `S` has no required traits: it can be an owned stream, a borrowed
+stream, a foreign-language handle or an application-defined identifier.
+`Asset<()>` holds no source. The supplied bytes must match the parsed source,
+which must not change while the structure is in use.
+
+Blocking reads, writes and patches need no source argument and require the
+appropriate `Read`, `Seek` and `Write` traits on `S`. Caller-driven task methods
+never access `S` and require none of those traits.
+
+`Asset<S>` is `Sync` when `S: Send`, so it can be shared through an `Arc`. Any
+number of threads can drive tasks on a shared asset at once. Blocking calls hold
+the source exclusively: a second blocking call on the same asset while one runs,
+from another thread or from inside a sink, fails with `Error::Io` instead of
+waiting.
 
 - `Asset::open(source, format)` uses the built-in handlers of the enabled features.
 - `Asset::open_with(&registry, source, format)` takes a `HandlerRegistry`.
@@ -370,17 +381,33 @@ Enable `tokio` with your format features to use `asset_io::tokio` with
 `AsyncRead + AsyncSeek` sources and `AsyncWrite` destinations:
 
 ```rust,ignore
-use asset_io::{tokio as asset, HandlerRegistry, ItemKind, NullSink, Updates};
+use asset_io::{tokio::Asset, NullSink, Updates};
 
-let registry = HandlerRegistry::builtin();
-let mut src = tokio::fs::File::open("image.jpg").await?;
-let structure = asset::parse(&registry, &mut src, None).await?;
-if let Some(item) = structure.item(ItemKind::Xmp)? {
-    let xmp = asset::read_content(&structure, &mut src, item).await?;
-}
+let mut asset = Asset::open(tokio::fs::File::open("image.jpg").await?, None).await?;
+let store = asset.c2pa_store().await?;
 let mut out = tokio::fs::File::create("out.jpg").await?;
-asset::write(&structure, &mut src, &mut out, &Updates::new().remove_c2pa(), &mut NullSink).await?;
+asset.write(&mut out, &Updates::new().remove_c2pa(), &mut NullSink).await?;
 ```
+
+`tokio::Asset` wraps the same representation as the core `Asset` and accepts owned
+or borrowed sources. Async methods take `&mut self`, ensuring exclusive source
+access without holding a lock or runtime borrow guard across an await. Their
+futures are `Send` when their inputs are `Send`. Use `open_with` to pass a caller's
+registry. `From<asset_io::Asset<S>>` and `into_asset` convert between wrappers
+without reparsing.
+
+For an item borrowed from the asset, split structure and source access:
+
+```rust,ignore
+let (structure, source) = asset.split_mut();
+if let Some(item) = structure.c2pa_item()? {
+    let bytes = asset_io::tokio::read_content(structure, source, item).await?;
+}
+```
+
+Alternatively, clone an item before calling `asset.read_item(&item).await` or
+`asset.read_content(&item).await`. The existing free adapter functions continue
+to accept a separate structure and source.
 
 `write_plan` and `execute` separate planning from execution; `c2pa_item` and
 `c2pa_store` find the store; `run` drives custom tasks. Writes start at the
@@ -402,6 +429,27 @@ become one request. Tasks are `Send`.
 - `Structure::parse_task(&registry, total, format)` creates a parse task.
 - `Structure::write_plan_task(&updates)` creates a planning task.
 - `Task::new(total, move |io| handler.parse_async(io))` runs a known handler.
+
+The source-independent asset API provides the same operations without exposing
+I/O traits:
+
+- `Asset::open_task(total, format)` uses built-in handlers and returns `Asset<()>`.
+- `Asset::open_with_task(&registry, total, format)` uses a caller's registry.
+- `asset.read_item_task(item)`, `read_content_task(item)` and `c2pa_store_task()`
+  request bytes without accessing the held source.
+- `asset.write_plan_task(&updates)` returns a plan for caller-driven execution.
+
+`Asset::from_structure(structure)` constructs a source-free asset without parsing.
+After driving a parse task, `asset.with_source(handle)` can attach a source
+identifier owned by another language, or a Rust stream. Tasks borrow only the
+structure and their arguments; even a non-`Send` source identifier does not stop
+the tasks from being `Send`. `split_mut()` provides separate structure/source
+borrows for custom Rust drivers.
+
+An application in another language can implement its own request loop or expose
+it through opaque operation handles: it may service reads synchronously or await
+its own I/O, without a Rust executor. The current C ABI offers synchronous
+read-at callbacks; caller-driven C operation handles are not yet exported.
 
 Writes run the same way: `WritePlan::start` (`asset_io::plan`) returns an
 `Execution` (`asset_io::execute`) whose `step` yields `Action::Read`,

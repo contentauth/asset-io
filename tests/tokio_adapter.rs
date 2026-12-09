@@ -36,6 +36,135 @@ fn inputs() -> [(&'static str, Vec<u8>); 3] {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn spawned_assets_match_blocking_and_source_independent_operations() {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<asset::Asset<()>>();
+    assert_sync::<asset::Asset<Cursor<Vec<u8>>>>();
+    for (format, input) in inputs() {
+        tokio::spawn(async move {
+            let blocking = Asset::open(Cursor::new(input.clone()), Some(format)).unwrap();
+            let mut source = Cursor::new(input);
+            source.set_position(1);
+            let mut asynchronous = asset::Asset::open(source, Some(format)).await.unwrap();
+            assert_eq!(asynchronous.segments(), blocking.segments());
+            let updates = Updates::new().set_c2pa(c2pa_store(&[&[7; 64]]));
+            let planned = asynchronous.plan(&updates).await.unwrap();
+            let plan = asynchronous.write_plan(&updates).await.unwrap();
+            assert_eq!(planned.segments(), plan.structure().segments());
+            let mut expected = Cursor::new(Vec::new());
+            blocking
+                .write(&mut expected, &updates, &mut NullSink)
+                .unwrap();
+            let mut output = Cursor::new(Vec::new());
+            let mut seen = Vec::new();
+            let written = asynchronous
+                .write(&mut output, &updates, &mut |chunk: Chunk<'_>| {
+                    seen.extend_from_slice(chunk.data);
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            assert_eq!(output.get_ref(), expected.get_ref());
+            assert_eq!(seen, *expected.get_ref());
+
+            let mut output = asset::Asset::from_parts(written, output);
+            assert_eq!(
+                output.c2pa_store().await.unwrap(),
+                Some(c2pa_store(&[&[7; 64]]))
+            );
+            let item = output.c2pa_item().unwrap().unwrap().clone();
+            let stored = output.read_item(&item).await.unwrap();
+            assert_eq!(
+                output.read_content(&item).await.unwrap(),
+                c2pa_store(&[&[7; 64]])
+            );
+            let (structure, source) = output.split_mut();
+            let borrowed_item = structure.c2pa_item().unwrap().unwrap();
+            assert_eq!(
+                asset::read_item(structure, source, borrowed_item)
+                    .await
+                    .unwrap(),
+                stored
+            );
+
+            let source_independent = output.into_asset();
+            assert_eq!(
+                asset::run(
+                    source_independent.c2pa_store_task(),
+                    &mut Cursor::new(expected.get_ref()),
+                )
+                .await
+                .unwrap(),
+                Some(c2pa_store(&[&[7; 64]]))
+            );
+            let (structure, source) = source_independent.into_parts();
+            let mut output: asset::Asset<_> =
+                Asset::from_structure(structure).with_source(source).into();
+            assert_eq!(
+                output.c2pa_store().await.unwrap(),
+                Some(c2pa_store(&[&[7; 64]]))
+            );
+            assert_eq!(output.total_size(), expected.get_ref().len() as u64);
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn assets_support_borrowed_sources_and_propagate_io_errors() {
+    let input = inputs()[0].1.clone();
+    let mut source = Cursor::new(input);
+    {
+        let registry = HandlerRegistry::builtin();
+        let mut borrowed = asset::Asset::open_with(&registry, &mut source, None)
+            .await
+            .unwrap();
+        assert_eq!(borrowed.c2pa_store().await.unwrap(), None);
+        borrowed.source_mut().set_position(1);
+    }
+    assert_eq!(source.position(), 1);
+    let empty = HandlerRegistry::new();
+    assert!(matches!(
+        asset::Asset::open_with(&empty, Cursor::new(inputs()[0].1.clone()), None).await,
+        Err(Error::UnsupportedFormat)
+    ));
+
+    let mut original = asset::Asset::open(source, None).await.unwrap();
+    let updates = Updates::new().set_c2pa(c2pa_store(&[]));
+    let mut output = Cursor::new(Vec::new());
+    let structure = original
+        .write(&mut output, &updates, &mut NullSink)
+        .await
+        .unwrap();
+    let mut broken = asset::Asset::from_parts(structure, Cursor::new(Vec::<u8>::new()));
+    assert!(matches!(
+        broken.c2pa_store().await,
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
+    *broken.source_mut() = output;
+    assert_eq!(broken.c2pa_store().await.unwrap(), Some(c2pa_store(&[])));
+    assert!(matches!(
+        original
+            .write(
+                &mut Cursor::new(Vec::new()),
+                &Updates::new(),
+                &mut |_: Chunk<'_>| { Err(Error::UserCanceled) }
+            )
+            .await,
+        Err(Error::UserCanceled)
+    ));
+    let (mut closed, reader) = tokio::io::duplex(64);
+    drop(reader);
+    assert!(matches!(
+        original
+            .write(&mut closed, &Updates::new(), &mut NullSink)
+            .await,
+        Err(Error::Io(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn spawned_adapters_match_blocking_reads_writes_and_sink_bytes() {
     for (format, input) in inputs() {
         tokio::spawn(async move {

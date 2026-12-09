@@ -47,7 +47,7 @@
 //! - **Structure**: the parsed description of an asset ([`Structure`]): its
 //!   segments, items and sub-assets, and the handler that parsed it. It is
 //!   geometry only and holds no bytes, so its reads take the stream as an
-//!   argument; an [`Asset`] holds the stream for them. A planned structure
+//!   argument; an [`Asset`] can hold the source for them. A planned structure
 //!   ([`Structure::plan`]) describes an output before it is written.
 //! - **Container**: a structural family (ISO BMFF, JPEG, RIFF). **Format**: a media
 //!   type within one (HEIC and MP4 are both ISO BMFF).
@@ -168,9 +168,14 @@
 //! # }
 //! ```
 //!
-//! [`Asset`] holds the source; [`Structure`] is the I/O-free description it
-//! wraps, whose methods take the source as an argument. Async and caller-driven
-//! code uses [`Structure::parse_task`] and the `*_async` methods directly.
+//! [`Asset`] can hold a source, a source identifier, or no source (`Asset<()>`).
+//! Its task methods do not access that source or require I/O traits: a caller
+//! drives [`Asset::open_task`], [`Asset::read_content_task`] or
+//! [`Asset::write_plan_task`] by supplying requested bytes. Blocking convenience
+//! methods require a `Read + Seek` source. The optional `asset_io::tokio::Asset`
+//! wraps the same representation with async stream conveniences.
+//! [`Structure`] remains the I/O-free description; its `*_async` methods compose
+//! custom computations without a runtime.
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 

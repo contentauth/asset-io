@@ -14,16 +14,116 @@
 //! `Asset`: a parsed structure together with the blocking stream it describes.
 #![cfg(all(feature = "jpeg", feature = "png", feature = "svg"))]
 
-use std::{io::Cursor, sync::Arc};
+use std::{io::Cursor, rc::Rc, sync::Arc};
 
 use asset_io::{
-    testing::c2pa_store, Asset, Chunk, Error, HandlerRegistry, ItemKind, NullSink, Structure,
-    Updates,
+    execute::Action,
+    task::{Progress, Task},
+    testing::c2pa_store,
+    Asset, Chunk, Error, HandlerRegistry, ItemKind, NullSink, Result, Structure, Updates,
 };
 
 const JPEG: &[u8] = &[0xff, 0xd8, 0xff, 0xd9];
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xae\x42\x60\x82";
 const SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg"></svg>"#;
+
+fn drive<T>(mut task: Task<'_, T>, source: &[u8]) -> Result<T> {
+    loop {
+        match task.resume()? {
+            Progress::Read(mut req) => {
+                let start = (req.offset() as usize).min(source.len());
+                let end = (start + req.window_len()).min(source.len());
+                let buf = req.buffer();
+                buf.clear();
+                buf.extend_from_slice(&source[start..end]);
+            }
+            Progress::Yield => {}
+            Progress::Done(value) => return Ok(value),
+            _ => unreachable!("unknown task progress"),
+        }
+    }
+}
+
+#[test]
+fn source_free_and_opaque_assets_support_caller_driven_reads_and_writes() {
+    fn assert_send<T: Send>(_: &T) {}
+
+    for (format, input) in [("jpg", JPEG), ("png", PNG), ("svg", SVG)] {
+        let registry = HandlerRegistry::builtin();
+        let source_free = drive(
+            Asset::open_with_task(&registry, input.len() as u64, Some(format)),
+            input,
+        )
+        .unwrap();
+        let updates = Updates::new().set_c2pa(c2pa_store(&[&[7; 64]]));
+        let plan = drive(source_free.write_plan_task(&updates), input).unwrap();
+        let mut execution = plan.start();
+        let mut bytes = Vec::new();
+        loop {
+            match execution.step(&mut NullSink).unwrap() {
+                Action::Read { offset, buf } => {
+                    let start = offset as usize;
+                    buf.copy_from_slice(&input[start..start + buf.len()]);
+                }
+                Action::Write(data) => bytes.extend_from_slice(data),
+                Action::Done => break,
+                _ => unreachable!("unknown execution action"),
+            }
+        }
+        drop(execution);
+        let output = Asset::from_structure(plan.into_structure());
+        let reparsed = drive(Asset::open_task(bytes.len() as u64, Some(format)), &bytes).unwrap();
+        assert_eq!(output.segments(), reparsed.segments());
+
+        // A foreign source identifier need not be Send, Sync, or implement I/O.
+        let identity = Rc::new(String::from("foreign source"));
+        let mut opaque = output.with_source(Rc::clone(&identity));
+        let item = opaque.c2pa_item().unwrap().unwrap();
+        let content = opaque.read_content_task(item);
+        assert_send(&content);
+        assert_eq!(drive(content, &bytes).unwrap(), c2pa_store(&[&[7; 64]]));
+        assert_eq!(
+            drive(opaque.read_item_task(item), &bytes).unwrap(),
+            opaque
+                .structure()
+                .slice_item(&bytes, item)
+                .unwrap()
+                .as_ref()
+        );
+        assert_eq!(
+            drive(opaque.c2pa_store_task(), &bytes).unwrap(),
+            reparsed
+                .c2pa_store_task()
+                .run(&mut Cursor::new(&bytes))
+                .unwrap()
+        );
+        let (structure, source) = opaque.split_mut();
+        assert!(Rc::ptr_eq(source, &identity));
+        assert_eq!(structure.total_size(), bytes.len() as u64);
+    }
+}
+
+#[test]
+fn caller_driven_assets_report_registry_and_short_source_errors() {
+    let registry = HandlerRegistry::new();
+    assert!(matches!(
+        drive(
+            Asset::open_with_task(&registry, JPEG.len() as u64, None),
+            JPEG
+        ),
+        Err(Error::UnsupportedFormat)
+    ));
+    assert!(matches!(
+        drive(Asset::open_task(JPEG.len() as u64, None), &JPEG[..2]),
+        Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof
+    ));
+
+    let source_free = drive(Asset::open_task(JPEG.len() as u64, None), JPEG).unwrap();
+    let mut blocking = source_free.with_source(Cursor::new(JPEG));
+    let (structure, source) = blocking.split_mut();
+    assert_eq!(structure.c2pa_store(source).unwrap(), None);
+    assert_eq!(blocking.c2pa_store().unwrap(), None);
+}
 
 #[test]
 fn reads_match_the_structure_api_and_geometry_is_available_directly() {
@@ -184,6 +284,68 @@ fn open_uses_the_builtins_and_open_with_the_given_registry() {
         Asset::open_with(&only_jpeg, Cursor::new(PNG), Some("png")),
         Err(Error::UnsupportedFormat)
     ));
+}
+
+#[test]
+fn shared_assets_drive_tasks_in_parallel_and_reject_concurrent_blocking_calls() {
+    fn assert_sync<T: Sync>() {}
+    assert_sync::<Asset>();
+    assert_sync::<Asset<std::fs::File>>();
+
+    let store = c2pa_store(&[&[7; 64]]);
+    let mut bytes = Vec::new();
+    Asset::open(Cursor::new(PNG), None)
+        .unwrap()
+        .write(
+            &mut bytes,
+            &Updates::new().set_c2pa(store.clone()),
+            &mut NullSink,
+        )
+        .unwrap();
+
+    // One source-free asset shared by several threads, each with its own source.
+    let shared = Arc::new(drive(Asset::open_task(bytes.len() as u64, None), &bytes).unwrap());
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                let (asset, bytes) = (Arc::clone(&shared), &bytes);
+                scope.spawn(move || drive(asset.c2pa_store_task(), bytes).unwrap())
+            })
+            .collect();
+        for worker in workers {
+            assert_eq!(worker.join().unwrap(), Some(store.clone()));
+        }
+    });
+
+    // A blocking call from another thread while one runs fails instead of waiting.
+    let blocking = Asset::open(Cursor::new(&bytes), None).unwrap();
+    let mut other = None;
+    blocking
+        .read(&mut |_: Chunk<'_>| {
+            other.get_or_insert_with(|| {
+                std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| blocking.c2pa_store().map(|_| ()))
+                        .join()
+                        .unwrap()
+                })
+            });
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(other, Some(Err(Error::Io(_)))));
+    assert_eq!(blocking.c2pa_store().unwrap(), Some(store));
+}
+
+#[test]
+fn an_asset_stays_usable_after_a_sink_panics() {
+    let asset = Asset::open(Cursor::new(JPEG), None).unwrap();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        asset.read(&mut |_: Chunk<'_>| std::panic::resume_unwind(Box::new(())))
+    }));
+    assert!(unwound.is_err());
+    assert_eq!(asset.c2pa_store().unwrap(), None);
+    assert_eq!(asset.into_source().into_inner(), JPEG);
 }
 
 #[test]

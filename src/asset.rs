@@ -11,13 +11,13 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! A parsed asset together with the blocking stream it was parsed from.
+//! A parsed asset with an optional source, independent of how I/O is driven.
 
 use std::{
-    cell::{RefCell, RefMut},
     fmt,
     io::{Read, Seek, Write},
     ops::Deref,
+    sync::{Mutex, MutexGuard, PoisonError, TryLockError},
 };
 
 use crate::{
@@ -29,12 +29,19 @@ use crate::{
     registry::HandlerRegistry,
     sink::Sink,
     structure::Structure,
+    task::Task,
     thumbnail::Thumbnail,
     updates::Updates,
     walk::Node,
 };
 
-/// A parsed [`Structure`] together with the blocking stream it describes.
+/// A parsed [`Structure`] together with a source it describes.
+///
+/// `S` has no required traits: it may be a stream, a foreign-language handle,
+/// or an application-defined source identifier. [`Asset<()>`] holds no source.
+/// The `*_task` methods never access `S`; the caller supplies the bytes through
+/// [`Task::resume`]. Only the blocking convenience methods require [`Read`] and
+/// [`Seek`].
 ///
 /// [`Structure`] is I/O-free: every method that needs bytes takes the source
 /// again. An `Asset` holds the source, so those calls need only their own
@@ -68,16 +75,22 @@ use crate::{
 /// `S` may be owned (a [`File`](std::fs::File)) or borrowed (`&mut File`). The
 /// source must keep the bytes the structure describes; nothing checks this.
 ///
-/// Methods take `&self`, so an [`Item`] borrowed from the asset can be passed
-/// back to it. The source is borrowed mutably for the duration of each call;
-/// calling back into the same asset from inside a [`Sink`] or a callback fails
-/// with [`Error::Io`] instead of reading concurrently.
+/// Blocking methods take `&self`, so an [`Item`] borrowed from the asset can be passed
+/// back to it. Each call holds the source exclusively; another call on the same
+/// asset while it runs, from another thread or from inside a [`Sink`] or
+/// callback, fails with [`Error::Io`] rather than waiting or reading
+/// concurrently.
 ///
-/// For async I/O, or for driving reads yourself, use the `*_async` and `*_task`
-/// methods of [`Structure`].
-pub struct Asset<S> {
+/// `Asset<S>` is `Sync` when `S: Send`, so it can be shared through an
+/// [`Arc`](std::sync::Arc). Task methods borrow only the structure, so any
+/// number of threads can drive tasks on a shared asset at once, each reading
+/// from its own source.
+///
+/// With the `tokio` feature, `asset_io::tokio::Asset` holds an async source.
+/// [`Structure`]'s `*_async` methods compose custom sans-I/O computations.
+pub struct Asset<S = ()> {
     structure: Structure,
-    source: RefCell<S>,
+    source: Mutex<S>,
 }
 
 impl<S> Asset<S> {
@@ -88,7 +101,7 @@ impl<S> Asset<S> {
     pub fn from_parts(structure: Structure, source: S) -> Self {
         Self {
             structure,
-            source: RefCell::new(source),
+            source: Mutex::new(source),
         }
     }
 
@@ -100,24 +113,124 @@ impl<S> Asset<S> {
     /// The source, for reads this type does not provide, such as an
     /// [`EmbeddedAsset::reader`].
     pub fn source_mut(&mut self) -> &mut S {
-        self.source.get_mut()
+        self.source
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Borrow the structure and source separately, for a driver that needs
+    /// mutable source access while borrowing an item or task from the structure.
+    pub fn split_mut(&mut self) -> (&Structure, &mut S) {
+        let source = self
+            .source
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        (&self.structure, source)
     }
 
     /// The structure and the source.
     pub fn into_parts(self) -> (Structure, S) {
-        (self.structure, self.source.into_inner())
+        let source = self
+            .source
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        (self.structure, source)
     }
 
     /// The source, discarding the structure.
     pub fn into_source(self) -> S {
-        self.source.into_inner()
+        self.into_parts().1
     }
 
-    fn src(&self) -> Result<RefMut<'_, S>> {
-        self.source.try_borrow_mut().map_err(|_| {
-            Error::Io(std::io::Error::other(
+    /// Read an item's stored bytes without accessing the held source.
+    ///
+    /// Supply bytes from the source this structure describes through
+    /// [`Task::resume`], or run the task with a blocking or async driver.
+    /// The task borrows only the structure and item, not `S`.
+    pub fn read_item_task<'a>(&'a self, item: &'a Item) -> Task<'a, Vec<u8>> {
+        let structure = &self.structure;
+        Task::new(structure.total_size(), move |mut io| async move {
+            structure.read_item_async(&mut io, item).await
+        })
+    }
+
+    /// Read an item's decoded content without accessing the held source; see
+    /// [`read_item_task`](Self::read_item_task).
+    pub fn read_content_task<'a>(&'a self, item: &'a Item) -> Task<'a, Vec<u8>> {
+        let structure = &self.structure;
+        Task::new(structure.total_size(), move |mut io| async move {
+            structure.read_content_async(&mut io, item).await
+        })
+    }
+
+    /// Read the combined C2PA store without accessing the held source; see
+    /// [`read_item_task`](Self::read_item_task).
+    pub fn c2pa_store_task(&self) -> Task<'_, Option<Vec<u8>>> {
+        let structure = &self.structure;
+        Task::new(structure.total_size(), move |mut io| async move {
+            structure.c2pa_store_async(&mut io).await
+        })
+    }
+
+    /// Build a write plan without accessing the held source; see
+    /// [`Structure::write_plan_task`].
+    ///
+    /// Execute the returned plan without I/O traits using [`WritePlan::start`].
+    pub fn write_plan_task<'f, 'a: 'f>(&'f self, updates: &'a Updates) -> Task<'f, WritePlan<'a>> {
+        self.structure.write_plan_task(updates)
+    }
+
+    fn src(&self) -> Result<MutexGuard<'_, S>> {
+        match self.source.try_lock() {
+            Ok(guard) => Ok(guard),
+            // Every operation seeks to absolute offsets, so a source left behind
+            // by a panicking sink or callback is still usable.
+            Err(TryLockError::Poisoned(poisoned)) => Ok(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => Err(Error::Io(std::io::Error::other(
                 "the asset's source is in use by an operation that is still running",
-            ))
+            ))),
+        }
+    }
+}
+
+impl Asset<()> {
+    /// A source-free asset. Its tasks ask the caller for bytes as needed.
+    pub fn from_structure(structure: Structure) -> Self {
+        Self::from_parts(structure, ())
+    }
+
+    /// Attach a source or source identifier without reparsing.
+    ///
+    /// The source must represent the bytes this structure describes.
+    pub fn with_source<S>(self, source: S) -> Asset<S> {
+        Asset::from_parts(self.structure, source)
+    }
+
+    /// Parse a source of `total` bytes with the built-in handlers, without doing
+    /// I/O. Drive the task to obtain a source-free asset, then optionally attach a
+    /// source with [`with_source`](Self::with_source).
+    ///
+    /// Format selection and errors follow [`Structure::parse_task`].
+    pub fn open_task(total: u64, format: Option<&str>) -> Task<'_, Self> {
+        let registry = HandlerRegistry::builtin();
+        Task::new(total, move |mut io| async move {
+            Structure::parse_async(&registry, &mut io, format)
+                .await
+                .map(Self::from_structure)
+        })
+    }
+
+    /// Parse with the caller's registry without doing I/O; see
+    /// [`open_task`](Self::open_task).
+    pub fn open_with_task<'a>(
+        registry: &'a HandlerRegistry,
+        total: u64,
+        format: Option<&'a str>,
+    ) -> Task<'a, Self> {
+        Task::new(total, move |mut io| async move {
+            Structure::parse_async(registry, &mut io, format)
+                .await
+                .map(Self::from_structure)
         })
     }
 }

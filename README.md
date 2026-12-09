@@ -71,9 +71,13 @@ for formats without a signature.
 
 The main types:
 
-- **`Asset`**: a parsed file with its blocking stream. Start here.
+- **`Asset<S>`**: a parsed file with an optional source. Blocking methods require
+  `Read + Seek`; caller-driven tasks impose no requirements on `S`.
+  `Asset<()>` holds no source. Start here.
+- **`tokio::Asset<S>`**: async stream conveniences over the same representation,
+  enabled by the optional `tokio` feature.
 - **`Structure`**: segments, items and byte ranges, without owning the bytes.
-  Use it for async I/O, write planning and hash geometry.
+  Use it for custom I/O, write planning and hash geometry.
 - **`Updates`**: XMP and C2PA manifest store changes. `write` returns the output's structure;
   `plan` computes it without writing.
 - **`HandlerRegistry`**: built-in and custom handlers. Libraries should accept a
