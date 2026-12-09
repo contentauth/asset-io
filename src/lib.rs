@@ -135,7 +135,8 @@
 //! typed options remain under [`containers`].
 //!
 //! Advanced clients use [`plan`] for declarative write plans, [`execute`] for
-//! caller-driven execution, [`patch`] for in-place patches as data, [`io`] for
+//! caller-driven execution, [`patch`] for in-place patches as data,
+//! [`operation`] for whole operations a binding can keep between calls, [`io`] for
 //! async reads and [`task`] for read requests
 //! and blocking or caller-driven task execution. The `*_async`, planning and
 //! task methods on [`Structure`] still compose these APIs; no runtime is required.
@@ -193,6 +194,7 @@ mod item;
 pub mod jumbf;
 #[cfg(feature = "memory-mapped")]
 mod mapped;
+pub mod operation;
 mod parse;
 pub mod patch;
 pub mod plan;

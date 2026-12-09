@@ -24,10 +24,7 @@ use std::{
 
 use asset_io::{
     container_api::MetadataUpdate,
-    execute::{Action, OwnedExecution},
-    patch::{Patch, PatchWrite},
-    plan::WritePlan,
-    task::{Progress, ReadRequest, Task},
+    operation::{Event, Operation},
     HandlerRegistry, Name, Relation, Role, SegmentId, Structure, TransferEncoding, Updates,
 };
 use cimpl::{
@@ -655,371 +652,12 @@ pub const ASSET_IO_EVENT_YIELD: i32 = 3;
 /// `asset_io_op_step`: finished; take the result, if any.
 pub const ASSET_IO_EVENT_DONE: i32 = 4;
 
-/// Zero bytes for a patch's zero-fill.
-static ZEROS: [u8; 64 * 1024] = [0; 64 * 1024];
-
-/// What an operation's task produces.
-enum Output {
-    Structure(Structure),
-    Bytes(Option<Vec<u8>>),
-    Patch(Patch<'static>),
-}
-
-/// What a finished operation holds for `asset_io_op_take_*`.
-enum Finished {
-    Structure(Arc<Structure>),
-    Bytes(Option<Vec<u8>>),
-}
-
-enum Phase {
-    Task(Task<'static, Output>),
-    /// Planning, then either finishing with the planned structure or executing.
-    Plan {
-        task: Task<'static, WritePlan<'static>>,
-        execute: bool,
-    },
-    Execute(Box<OwnedExecution<'static>>),
-    Patch {
-        patch: Patch<'static>,
-        /// The next write, and how much of it has been handed out.
-        next: usize,
-        done: u64,
-    },
-    Done(Option<Finished>),
-    Failed,
-}
-
-enum Pending {
-    None,
-    Task {
-        req: ReadRequest<'static>,
-        lent: bool,
-    },
-    Execute {
-        offset: u64,
-        len: usize,
-    },
-}
-
-/// One write event: where its bytes land and where they are.
-#[derive(Clone, Copy)]
-struct Tag {
-    segment: usize,
-    role: u32,
-    offset: u64,
-    /// Start within the execution's write data, or the patch write's data.
-    start: usize,
-    len: usize,
-}
-
-enum Current {
-    None,
-    /// The write of `tags[index]` of the current execution write.
-    Execute(usize),
-    /// Bytes of the patch write at `write`.
-    PatchBytes {
-        write: usize,
-        tag: Tag,
-    },
-    PatchZeros(Tag),
-}
-
 /// Opaque caller-driven operation: parsing, reading, planning, writing or
 /// patching, with every byte of I/O done by the caller (see README).
-pub struct AssetIoOp {
-    phase: Phase,
-    pending: Pending,
-    current: Current,
-    tags: Vec<Tag>,
-    /// The asset a patch is written into, to tag its writes.
-    target: Option<Arc<Structure>>,
-}
+pub struct AssetIoOp(Operation);
 
-enum Flow<T> {
-    Event(i32),
-    Done(T),
-}
-
-impl AssetIoOp {
-    fn new(phase: Phase) -> Self {
-        Self {
-            phase,
-            pending: Pending::None,
-            current: Current::None,
-            tags: Vec::new(),
-            target: None,
-        }
-    }
-
-    fn fail(&mut self, e: asset_io::Error) -> cimpl::Error {
-        self.phase = Phase::Failed;
-        self.pending = Pending::None;
-        self.current = Current::None;
-        CoreError(e).into()
-    }
-
-    /// Resume `task`, keeping a read it asks for until the caller completes it.
-    fn resume<T>(task: &mut Task<'static, T>, pending: &mut Pending) -> asset_io::Result<Flow<T>> {
-        Ok(match task.resume()? {
-            Progress::Read(req) => {
-                *pending = Pending::Task {
-                    req: req.into_owned(),
-                    lent: false,
-                };
-                Flow::Event(ASSET_IO_EVENT_READ)
-            }
-            Progress::Yield => Flow::Event(ASSET_IO_EVENT_YIELD),
-            Progress::Done(value) => Flow::Done(value),
-            _ => Flow::Event(ASSET_IO_EVENT_YIELD),
-        })
-    }
-
-    fn step(&mut self) -> Result<i32, cimpl::Error> {
-        if !matches!(self.pending, Pending::None) {
-            return Err(invalid("complete the pending read before stepping"));
-        }
-        if let Current::Execute(index) = self.current {
-            if index + 1 < self.tags.len() {
-                self.current = Current::Execute(index + 1);
-                return Ok(ASSET_IO_EVENT_WRITE);
-            }
-        }
-        self.current = Current::None;
-        loop {
-            let next = match &mut self.phase {
-                Phase::Task(task) => match Self::resume(task, &mut self.pending) {
-                    Ok(Flow::Event(event)) => return Ok(event),
-                    Ok(Flow::Done(Output::Structure(s))) => {
-                        Phase::Done(Some(Finished::Structure(Arc::new(s))))
-                    }
-                    Ok(Flow::Done(Output::Bytes(b))) => Phase::Done(Some(Finished::Bytes(b))),
-                    Ok(Flow::Done(Output::Patch(patch))) => Phase::Patch {
-                        patch,
-                        next: 0,
-                        done: 0,
-                    },
-                    Err(e) => return Err(self.fail(e)),
-                },
-                Phase::Plan { task, execute } => match Self::resume(task, &mut self.pending) {
-                    Ok(Flow::Event(event)) => return Ok(event),
-                    Ok(Flow::Done(plan)) if *execute => {
-                        Phase::Execute(Box::new(plan.into_execution()))
-                    }
-                    Ok(Flow::Done(plan)) => {
-                        Phase::Done(Some(Finished::Structure(Arc::new(plan.into_structure()))))
-                    }
-                    Err(e) => return Err(self.fail(e)),
-                },
-                Phase::Execute(execution) => {
-                    let mut tags = Vec::new();
-                    let mut start = 0usize;
-                    let mut sink = |c: asset_io::Chunk<'_>| {
-                        tags.push(Tag {
-                            segment: c.segment.index(),
-                            role: role(c.role),
-                            offset: c.offset,
-                            start,
-                            len: c.data.len(),
-                        });
-                        start += c.data.len();
-                        Ok(())
-                    };
-                    let action = match execution.step(&mut sink) {
-                        Ok(Action::Read { offset, buf }) => Some(Some((offset, buf.len()))),
-                        Ok(Action::Write(_)) => Some(None),
-                        Ok(Action::Done) => None,
-                        Ok(_) => return Err(invalid("unsupported execution action")),
-                        Err(e) => return Err(self.fail(e)),
-                    };
-                    drop(sink);
-                    match action {
-                        Some(Some((offset, len))) => {
-                            self.pending = Pending::Execute { offset, len };
-                            return Ok(ASSET_IO_EVENT_READ);
-                        }
-                        Some(None) if tags.is_empty() => continue,
-                        Some(None) => {
-                            self.tags = tags;
-                            self.current = Current::Execute(0);
-                            return Ok(ASSET_IO_EVENT_WRITE);
-                        }
-                        None => {
-                            let Phase::Execute(execution) =
-                                std::mem::replace(&mut self.phase, Phase::Failed)
-                            else {
-                                unreachable!("the phase was just matched")
-                            };
-                            let output = (*execution).into_plan().into_structure();
-                            Phase::Done(Some(Finished::Structure(Arc::new(output))))
-                        }
-                    }
-                }
-                Phase::Patch { patch, next, done } => {
-                    let Some(write) = patch.get(*next) else {
-                        self.phase = Phase::Done(None);
-                        return Ok(ASSET_IO_EVENT_DONE);
-                    };
-                    let target = self.target.as_deref();
-                    match write {
-                        PatchWrite::Bytes { offset, data } => {
-                            let (segment, role) = locate(target, offset);
-                            self.current = Current::PatchBytes {
-                                write: *next,
-                                tag: Tag {
-                                    segment,
-                                    role,
-                                    offset,
-                                    start: 0,
-                                    len: data.len(),
-                                },
-                            };
-                            *next += 1;
-                        }
-                        PatchWrite::Zeros { offset, len } => {
-                            let n = (len - *done).min(ZEROS.len() as u64);
-                            let at = offset + *done;
-                            let (segment, role) = locate(target, at);
-                            self.current = Current::PatchZeros(Tag {
-                                segment,
-                                role,
-                                offset: at,
-                                start: 0,
-                                len: n as usize,
-                            });
-                            *done += n;
-                            if *done == len {
-                                *next += 1;
-                                *done = 0;
-                            }
-                        }
-                        _ => return Err(invalid("unsupported patch write")),
-                    }
-                    return Ok(ASSET_IO_EVENT_WRITE);
-                }
-                Phase::Done(_) => return Ok(ASSET_IO_EVENT_DONE),
-                Phase::Failed => return Err(invalid("the operation has already failed")),
-            };
-            self.phase = next;
-        }
-    }
-
-    fn read_request(&self) -> Result<(u64, usize, usize), cimpl::Error> {
-        match &self.pending {
-            Pending::Task { req, .. } => Ok((req.offset(), req.min_len(), req.window_len())),
-            Pending::Execute { offset, len } => Ok((*offset, *len, *len)),
-            Pending::None => Err(invalid("no read is pending")),
-        }
-    }
-
-    fn read_buffer(&mut self) -> Result<&mut [u8], cimpl::Error> {
-        match &mut self.pending {
-            Pending::Task { req, lent } => {
-                let window = req.window_len();
-                let buf = req.buffer();
-                buf.clear();
-                buf.resize(window, 0);
-                *lent = true;
-                Ok(buf)
-            }
-            Pending::Execute { .. } => match &mut self.phase {
-                Phase::Execute(execution) => execution
-                    .read_buffer()
-                    .ok_or_else(|| invalid("no read is pending")),
-                _ => Err(invalid("no read is pending")),
-            },
-            Pending::None => Err(invalid("no read is pending")),
-        }
-    }
-
-    /// Complete the pending read with `len` bytes, already in the buffer
-    /// (`data` is `None`) or copied from `data`.
-    fn complete(&mut self, len: usize, data: Option<&[u8]>) -> Result<(), cimpl::Error> {
-        match &mut self.pending {
-            Pending::Task { req, lent } => {
-                if len > req.window_len() {
-                    return Err(invalid("more bytes than the read asked for"));
-                }
-                let buf = req.buffer();
-                match data {
-                    Some(data) => {
-                        buf.clear();
-                        buf.extend_from_slice(data);
-                    }
-                    None if *lent => buf.truncate(len),
-                    None => return Err(invalid("borrow the read buffer before committing")),
-                }
-            }
-            Pending::Execute { len: wanted, .. } => {
-                if len != *wanted {
-                    let e = asset_io::Error::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "read supplied fewer or more bytes than requested",
-                    ));
-                    return Err(self.fail(e));
-                }
-                if let Some(data) = data {
-                    self.read_buffer()?.copy_from_slice(data);
-                }
-            }
-            Pending::None => return Err(invalid("no read is pending")),
-        }
-        self.pending = Pending::None;
-        Ok(())
-    }
-
-    fn write_data(&self) -> Result<(&[u8], Tag), cimpl::Error> {
-        let none = || invalid("no write is pending");
-        match (&self.current, &self.phase) {
-            (Current::Execute(index), Phase::Execute(execution)) => {
-                let tag = *self.tags.get(*index).ok_or_else(none)?;
-                let data = execution.write_data().ok_or_else(none)?;
-                Ok((&data[tag.start..tag.start + tag.len], tag))
-            }
-            (Current::PatchBytes { write, tag }, Phase::Patch { patch, .. }) => {
-                match patch.get(*write) {
-                    Some(PatchWrite::Bytes { data, .. }) => Ok((data, *tag)),
-                    _ => Err(none()),
-                }
-            }
-            (Current::PatchZeros(tag), Phase::Patch { .. }) => Ok((&ZEROS[..tag.len], *tag)),
-            _ => Err(none()),
-        }
-    }
-
-    fn take(&mut self) -> Result<Finished, cimpl::Error> {
-        match &mut self.phase {
-            Phase::Done(result) => result
-                .take()
-                .ok_or_else(|| invalid("the operation has no result to take")),
-            _ => Err(invalid("the operation has not finished")),
-        }
-    }
-}
-
-/// The segment index and role of `offset` in `structure`, or all ones if unknown.
-fn locate(structure: Option<&Structure>, offset: u64) -> (usize, u32) {
-    let unknown = (usize::MAX, u32::MAX);
-    let Some(s) = structure else { return unknown };
-    let index = s
-        .segments()
-        .partition_point(|seg| seg.range().end() <= offset);
-    let Some(seg) = s.segments().get(index) else {
-        return unknown;
-    };
-    seg.regions()
-        .find(|(_, r)| r.offset() <= offset && offset < r.end())
-        .map_or(unknown, |(r, _)| (index, role(r)))
-}
-
-fn op(phase: Phase) -> *mut AssetIoOp {
-    box_tracked!(AssetIoOp::new(phase))
-}
-
-fn task<F>(total: u64, f: impl FnOnce(asset_io::io::Io) -> F) -> Phase
-where
-    F: std::future::Future<Output = asset_io::Result<Output>> + Send + 'static,
-{
-    Phase::Task(Task::new(total, f))
+fn op(operation: Operation) -> *mut AssetIoOp {
+    box_tracked!(AssetIoOp(operation))
 }
 
 /// Parse a source of `size` bytes, with every read done by the caller. NULL
@@ -1037,12 +675,7 @@ pub extern "C" fn asset_io_op_parse(
         } else {
             Some(cstr_or_return!(format, ptr::null_mut()))
         };
-        let registry = Arc::clone(&r.0);
-        op(task(size, move |mut io| async move {
-            Structure::parse_async(&registry, &mut io, format.as_deref())
-                .await
-                .map(Output::Structure)
-        }))
+        op(Operation::parse(Arc::clone(&r.0), size, format))
     })
 }
 
@@ -1055,8 +688,8 @@ pub extern "C" fn asset_io_op_item_bytes(
     decoded: u32,
 ) -> *mut AssetIoOp {
     boundary(ptr::null_mut(), || {
-        let s = deref_or_return!(structure, AssetIoStructure, ptr::null_mut());
-        if s.0.items().nth(index).is_none() {
+        let s = Arc::clone(&deref_or_return!(structure, AssetIoStructure, ptr::null_mut()).0);
+        if s.items().nth(index).is_none() {
             invalid("item index out of range").set_last();
             return ptr::null_mut();
         }
@@ -1064,19 +697,11 @@ pub extern "C" fn asset_io_op_item_bytes(
             invalid("decoded must be 0 or 1").set_last();
             return ptr::null_mut();
         }
-        let s = Arc::clone(&s.0);
-        op(task(s.total_size(), move |mut io| async move {
-            let item = s
-                .items()
-                .nth(index)
-                .ok_or(asset_io::Error::NotFound { what: "item" })?;
-            let bytes = if decoded == 1 {
-                s.read_content_async(&mut io, item).await?
-            } else {
-                s.read_item_async(&mut io, item).await?
-            };
-            Ok(Output::Bytes(Some(bytes)))
-        }))
+        let operation = ok_or_return!(
+            Operation::read_item(s, index, decoded == 1).map_err(CoreError),
+            ptr::null_mut()
+        );
+        op(operation)
     })
 }
 
@@ -1086,9 +711,7 @@ pub extern "C" fn asset_io_op_item_bytes(
 pub extern "C" fn asset_io_op_c2pa_store(structure: *mut AssetIoStructure) -> *mut AssetIoOp {
     boundary(ptr::null_mut(), || {
         let s = Arc::clone(&deref_or_return!(structure, AssetIoStructure, ptr::null_mut()).0);
-        op(task(s.total_size(), move |mut io| async move {
-            s.c2pa_store_async(&mut io).await.map(Output::Bytes)
-        }))
+        op(Operation::c2pa_store(s))
     })
 }
 
@@ -1099,9 +722,10 @@ fn plan_op(
 ) -> *mut AssetIoOp {
     let s = Arc::clone(&deref_or_return!(structure, AssetIoStructure, ptr::null_mut()).0);
     let u = Arc::clone(&deref_or_return!(updates, AssetIoUpdates, ptr::null_mut()).0);
-    op(Phase::Plan {
-        task: s.write_plan_task_owned(u),
-        execute,
+    op(if execute {
+        Operation::write(s, u)
+    } else {
+        Operation::plan(s, u)
     })
 }
 
@@ -1144,13 +768,7 @@ pub extern "C" fn asset_io_op_patch_c2pa(
         } else {
             bytes_or_return!(store, len, "store", ptr::null_mut()).to_vec()
         };
-        let target = Arc::clone(&s);
-        let mut op = AssetIoOp::new(task(s.total_size(), move |mut io| async move {
-            let patch = s.c2pa_store_patch_async(&mut io, &store).await?;
-            Ok(Output::Patch(patch.into_owned()))
-        }));
-        op.target = Some(target);
-        box_tracked!(op)
+        op(Operation::patch_c2pa_store(s, store))
     })
 }
 
@@ -1160,7 +778,12 @@ pub extern "C" fn asset_io_op_patch_c2pa(
 pub extern "C" fn asset_io_op_step(op: *mut AssetIoOp) -> i32 {
     boundary(-1, || {
         let mut o = deref_mut_or_return!(op, AssetIoOp, -1);
-        ok_or_return!(o.step(), -1)
+        match ok_or_return!(o.0.step().map_err(CoreError), -1) {
+            Event::Read => ASSET_IO_EVENT_READ,
+            Event::Write => ASSET_IO_EVENT_WRITE,
+            Event::Done => ASSET_IO_EVENT_DONE,
+            _ => ASSET_IO_EVENT_YIELD,
+        }
     })
 }
 
@@ -1175,16 +798,20 @@ pub extern "C" fn asset_io_op_read_request(
 ) -> i32 {
     boundary(-1, || {
         let o = deref_mut_or_return!(op, AssetIoOp, -1);
-        let (at, min, max) = ok_or_return!(o.read_request(), -1);
+        let req = ok_or_return!(
+            o.0.read_request()
+                .ok_or_else(|| invalid("no read is pending")),
+            -1
+        );
         unsafe {
             if !offset.is_null() {
-                *offset = at;
+                *offset = req.offset;
             }
             if !min_len.is_null() {
-                *min_len = min;
+                *min_len = req.min_len;
             }
             if !max_len.is_null() {
-                *max_len = max;
+                *max_len = req.max_len;
             }
         }
         0
@@ -1201,7 +828,7 @@ pub extern "C" fn asset_io_op_read_buffer(op: *mut AssetIoOp, capacity: *mut usi
             *capacity = 0;
         }
         let mut o = deref_mut_or_return!(op, AssetIoOp, ptr::null_mut());
-        let buf = ok_or_return!(o.read_buffer(), ptr::null_mut());
+        let buf = ok_or_return!(o.0.read_buffer().map_err(CoreError), ptr::null_mut());
         unsafe {
             *capacity = buf.len();
         }
@@ -1215,7 +842,7 @@ pub extern "C" fn asset_io_op_read_buffer(op: *mut AssetIoOp, capacity: *mut usi
 pub extern "C" fn asset_io_op_read_commit(op: *mut AssetIoOp, len: usize) -> i32 {
     boundary(-1, || {
         let mut o = deref_mut_or_return!(op, AssetIoOp, -1);
-        ok_or_return!(o.complete(len, None), -1);
+        ok_or_return!(o.0.commit_read(len).map_err(CoreError), -1);
         0
     })
 }
@@ -1230,7 +857,7 @@ pub extern "C" fn asset_io_op_read_supply(op: *mut AssetIoOp, data: *const u8, l
         } else {
             bytes_or_return!(data, len, "data", -1)
         };
-        ok_or_return!(o.complete(len, Some(data)), -1);
+        ok_or_return!(o.0.supply_read(data).map_err(CoreError), -1);
         0
     })
 }
@@ -1253,20 +880,24 @@ pub extern "C" fn asset_io_op_write_data(
             *len = 0;
         }
         let o = deref_mut_or_return!(op, AssetIoOp, ptr::null());
-        let (data, tag) = ok_or_return!(o.write_data(), ptr::null());
+        let chunk = ok_or_return!(
+            o.0.write_data()
+                .ok_or_else(|| invalid("no write is pending")),
+            ptr::null()
+        );
         unsafe {
-            *len = data.len();
+            *len = chunk.data.len();
             if !offset.is_null() {
-                *offset = tag.offset;
+                *offset = chunk.offset;
             }
             if !segment.is_null() {
-                *segment = tag.segment;
+                *segment = chunk.segment.map_or(usize::MAX, SegmentId::index);
             }
             if !role.is_null() {
-                *role = tag.role;
+                *role = chunk.role.map_or(u32::MAX, self::role);
             }
         }
-        data.as_ptr()
+        chunk.data.as_ptr()
     })
 }
 
@@ -1275,14 +906,8 @@ pub extern "C" fn asset_io_op_write_data(
 pub extern "C" fn asset_io_op_take_structure(op: *mut AssetIoOp) -> *mut AssetIoStructure {
     boundary(ptr::null_mut(), || {
         let mut o = deref_mut_or_return!(op, AssetIoOp, ptr::null_mut());
-        match ok_or_return!(o.take(), ptr::null_mut()) {
-            Finished::Structure(s) => box_tracked!(AssetIoStructure(s)),
-            Finished::Bytes(b) => {
-                o.phase = Phase::Done(Some(Finished::Bytes(b)));
-                invalid("the operation's result is bytes").set_last();
-                ptr::null_mut()
-            }
-        }
+        let s = ok_or_return!(o.0.take_structure().map_err(CoreError), ptr::null_mut());
+        box_tracked!(AssetIoStructure(Arc::new(s)))
     })
 }
 
@@ -1291,15 +916,10 @@ pub extern "C" fn asset_io_op_take_structure(op: *mut AssetIoOp) -> *mut AssetIo
 pub extern "C" fn asset_io_op_take_buffer(op: *mut AssetIoOp) -> *mut AssetIoBuffer {
     boundary(ptr::null_mut(), || {
         let mut o = deref_mut_or_return!(op, AssetIoOp, ptr::null_mut());
-        match ok_or_return!(o.take(), ptr::null_mut()) {
-            Finished::Bytes(Some(bytes)) => buffer(bytes),
-            Finished::Bytes(None) => {
+        match ok_or_return!(o.0.take_bytes().map_err(CoreError), ptr::null_mut()) {
+            Some(bytes) => buffer(bytes),
+            None => {
                 cimpl::Error::new("NotFound", "metadata is absent").set_last();
-                ptr::null_mut()
-            }
-            Finished::Structure(s) => {
-                o.phase = Phase::Done(Some(Finished::Structure(s)));
-                invalid("the operation's result is a structure").set_last();
                 ptr::null_mut()
             }
         }

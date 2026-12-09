@@ -448,9 +448,12 @@ borrows for custom Rust drivers.
 
 An application in another language can implement its own request loop or expose
 it through opaque operation handles: it may service reads synchronously or await
-its own I/O, without a Rust executor. The C ABI does both: read-at callbacks,
-and caller-driven operation handles (`asset_io_op_*`; see the
-[C bindings](../asset-io-c/README.md#caller-driven-operations)).
+its own I/O, without a Rust executor. `asset_io::operation::Operation` is that
+handle: a whole parse, read, plan, write or C2PA patch that borrows nothing and
+never calls back. Each `step` returns `Event::Read`, `Write`, `Yield` or `Done`.
+The [C bindings](../asset-io-c/README.md#caller-driven-operations)
+(`asset_io_op_*`) and the [Wasm/JavaScript proof](../asset-io-wasm/README.md)
+are thin wrappers over it.
 
 Writes run the same way: `WritePlan::start` (`asset_io::plan`) returns an
 `Execution` (`asset_io::execute`) whose `step` yields `Action::Read`,
