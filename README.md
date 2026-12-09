@@ -136,6 +136,8 @@ cargo run --example tokio_client --features all-formats,tokio -- inspect photo.j
   writing, testing and adding format handlers
 - [C bindings](https://github.com/contentauth/asset-io/blob/main/asset-io-c/README.md) for C, C++, Python and Swift,
   built from this repository
+- [Wasm/JavaScript proof](https://github.com/contentauth/asset-io/blob/main/asset-io-wasm/README.md):
+  parsing, writing and patching with JavaScript's own async I/O
 - [Release notes](https://github.com/contentauth/asset-io/blob/main/CHANGELOG.md)
 
 ## Contributions and feedback
