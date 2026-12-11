@@ -20,6 +20,7 @@ use std::{
 };
 
 use crate::{
+    diagnostic::ParseDiagnostic,
     error::{Error, Result},
     handler::{ContainerHandler, ReadSeek, ReadWriteSeek},
     io::Io,
@@ -164,6 +165,7 @@ pub struct Structure {
     /// here on are data beyond the end of it.
     boxes: usize,
     attachment: Option<Arc<dyn Attached>>,
+    diagnostics: Vec<ParseDiagnostic>,
     /// Where the elements of [subdividing](Segment::subdivides) segments start
     /// after the first, in file order; see [`StructureBuilder::split`].
     splits: Vec<Split>,
@@ -178,6 +180,15 @@ struct Split {
 }
 
 impl Structure {
+    /// Non-fatal issues found while parsing this asset.
+    ///
+    /// A parser reports a diagnostic when it can safely describe a recoverable
+    /// problem instead of failing. Clients that require strict validation can
+    /// reject structures with any diagnostics.
+    pub fn diagnostics(&self) -> &[ParseDiagnostic] {
+        &self.diagnostics
+    }
+
     /// What the container [attached](StructureBuilder::attach) to this structure, if
     /// it is a `T`. Handlers use it for state that is not geometry: how a payload is
     /// encoded, or what a later write needs to know.
@@ -1168,6 +1179,7 @@ pub struct StructureBuilder {
     /// Segment index where data beyond the container's structure starts, if declared.
     boxes: Option<usize>,
     attachment: Option<Arc<dyn Attached>>,
+    diagnostics: Vec<ParseDiagnostic>,
     splits: Vec<Split>,
 }
 
@@ -1188,6 +1200,7 @@ impl StructureBuilder {
             sub_starts: Vec::new(),
             boxes: None,
             attachment: None,
+            diagnostics: Vec::new(),
             splits: Vec::new(),
         }
     }
@@ -1200,6 +1213,12 @@ impl StructureBuilder {
         value: T,
     ) -> &mut Self {
         self.attachment = Some(Arc::new(value));
+        self
+    }
+
+    /// Record a non-fatal issue found while parsing.
+    pub fn diagnostic(&mut self, diagnostic: ParseDiagnostic) -> &mut Self {
+        self.diagnostics.push(diagnostic);
         self
     }
 
@@ -1513,6 +1532,7 @@ impl StructureBuilder {
             subassets,
             boxes,
             attachment: self.attachment,
+            diagnostics: self.diagnostics,
             splits: self.splits,
         })
     }

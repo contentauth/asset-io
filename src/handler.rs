@@ -37,7 +37,7 @@ use crate::{
     structure::{SegmentId, Structure},
     task::block_on,
     walk::Node,
-    Updates,
+    ParseOptions, Updates,
 };
 
 /// A readable, seekable stream. Blanket-implemented, so any `Read + Seek` works.
@@ -197,6 +197,18 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
     /// `Box::pin(async move { ... })`.
     fn parse_async(self: Arc<Self>, io: Io) -> BoxFuture<'static, Result<Structure>>;
 
+    /// Parse the whole structure with container-specific options.
+    ///
+    /// Handlers that define parse options override this method. Other handlers
+    /// ignore them and use [`parse_async`](Self::parse_async).
+    fn parse_async_with_options(
+        self: Arc<Self>,
+        io: Io,
+        _options: ParseOptions,
+    ) -> BoxFuture<'static, Result<Structure>> {
+        self.parse_async(io)
+    }
+
     /// Parse the whole structure of an asset from a stream, reading it with
     /// blocking calls. This runs [`parse_async`](Self::parse_async); there is no
     /// need to implement it.
@@ -204,6 +216,20 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
         let total = src.seek(SeekFrom::End(0))?;
         src.seek(SeekFrom::Start(0))?;
         block_on(total, src, |io| self.parse_async(io))
+    }
+
+    /// Parse the whole structure from a stream with container-specific options.
+    ///
+    /// This runs [`parse_async_with_options`](Self::parse_async_with_options);
+    /// there is no need to implement it.
+    fn parse_with_options(
+        self: Arc<Self>,
+        src: &mut dyn ReadSeek,
+        options: ParseOptions,
+    ) -> Result<Structure> {
+        let total = src.seek(SeekFrom::End(0))?;
+        src.seek(SeekFrom::Start(0))?;
+        block_on(total, src, |io| self.parse_async_with_options(io, options))
     }
 
     /// Describe the write of the asset with `updates` applied: the structure of the

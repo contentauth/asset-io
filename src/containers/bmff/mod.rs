@@ -29,6 +29,10 @@
 //! are [`ItemKind::Other`] items labelled `merkle`. An XMP `uuid` box is an
 //! [`ItemKind::Xmp`] item.
 //!
+//! Parsing rejects boxes whose declared sizes exceed the file, including `mdat`.
+//! For repair or inspection of truncated recordings, [`BmffParseOptions`] can
+//! explicitly allow an overlong `mdat` to be clamped to the available bytes.
+//!
 //! HEIF items found through a file-level `meta` box are items too, with their item
 //! type as [`native_type`](crate::Item::native_type), their `item_ID` as
 //! [`native_id`](crate::Item::native_id) and every `iref` reference from them as
@@ -105,8 +109,8 @@ use crate::{
         MetadataUpdate, OffsetMap, PlanBuilder, ReadSeek, Relocate, StructureBuilder, WritePlan,
         MAX_SEGMENT_SIZE,
     },
-    ByteRange, Encoding, Error, Item, ItemKind, Name, Node, Relation, RelationKind, Result, Role,
-    Segment, SegmentId, SegmentKind, Structure, Updates,
+    ByteRange, Encoding, Error, Item, ItemKind, Name, Node, ParseDiagnostic, ParseOptions,
+    Relation, RelationKind, Result, Role, Segment, SegmentId, SegmentKind, Structure, Updates,
 };
 
 /// C2PA content provenance box type, `D8FEC3D6-1B0E-483C-9297-5828877EC481`.
@@ -194,6 +198,43 @@ impl BmffUpdates for Updates {
     }
 }
 
+/// ISO BMFF options for parsing, attached to [`ParseOptions`].
+///
+/// By default, an `mdat` whose declared size exceeds the file is rejected. This
+/// option is for repair and inspection tools that intentionally read truncated
+/// recordings.
+///
+/// ```no_run
+/// use asset_io::{containers::bmff::BmffParseOptions, HandlerRegistry, ParseOptions, Structure};
+///
+/// # fn inspect(mut file: std::fs::File) -> asset_io::Result<()> {
+/// let options = ParseOptions::new().set_extension(BmffParseOptions::new().clamp_truncated_mdat());
+/// let registry = HandlerRegistry::builtin();
+/// let structure = Structure::parse_with_options(&registry, &mut file, Some("mov"), options)?;
+/// for diagnostic in structure.diagnostics() {
+///     eprintln!("{}: {}", diagnostic.code(), diagnostic.message());
+/// }
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BmffParseOptions {
+    clamp_truncated_mdat: bool,
+}
+
+impl BmffParseOptions {
+    /// Create strict BMFF parsing options.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clamp an overlong `mdat` to the bytes available in the file.
+    pub fn clamp_truncated_mdat(mut self) -> Self {
+        self.clamp_truncated_mdat = true;
+        self
+    }
+}
+
 /// Longest purpose string looked for: longer than any defined purpose.
 const MAX_PURPOSE_LEN: usize = 32;
 
@@ -269,7 +310,19 @@ impl ContainerHandler for BmffHandler {
     }
 
     fn parse_async(self: Arc<Self>, io: Io) -> BoxFuture<'static, Result<Structure>> {
-        Box::pin(parse_with(self, io))
+        self.parse_async_with_options(io, ParseOptions::new())
+    }
+
+    fn parse_async_with_options(
+        self: Arc<Self>,
+        io: Io,
+        options: ParseOptions,
+    ) -> BoxFuture<'static, Result<Structure>> {
+        let options = options
+            .extension::<BmffParseOptions>()
+            .copied()
+            .unwrap_or_default();
+        Box::pin(parse_with(self, io, options))
     }
 
     fn write_plan_async<'f, 'a: 'f>(
@@ -326,13 +379,16 @@ impl ContainerHandler for BmffHandler {
 
     fn walk(
         &self,
-        _structure: &Structure,
+        structure: &Structure,
         src: &mut dyn ReadSeek,
         f: &mut dyn FnMut(&Node<'_>) -> Result<()>,
     ) -> Result<()> {
         let total = src.seek(SeekFrom::End(0))?;
+        let options = container_api::attachment::<BmffAttachment>(structure)
+            .copied()
+            .unwrap_or_default();
         block_on(total, src, |mut io| async move {
-            walk(&mut io, 0, total, f).await
+            walk_with_options(&mut io, 0, total, f, options.options.clamp_truncated_mdat).await
         })
     }
 }
@@ -343,9 +399,20 @@ fn parse<R: std::io::Read + std::io::Seek>(src: &mut R) -> Result<Structure> {
     handler().parse(src)
 }
 
+#[cfg(test)]
+fn parse_with_options<R: std::io::Read + std::io::Seek>(
+    src: &mut R,
+    options: ParseOptions,
+) -> Result<Structure> {
+    let registry = crate::HandlerRegistry::new().with_handler(BmffHandler);
+    Structure::parse_with_options(&registry, src, Some("mov"), options)
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BoxHeader {
-    /// Whole box, clamped as described on [`read_header`].
+    /// Declared size before any recovery.
+    declared_size: u64,
+    /// Whole box, clamped only when explicitly allowed.
     size: u64,
     /// 8, or 16 with an extended size.
     header_len: u32,
@@ -356,9 +423,13 @@ struct BoxHeader {
 ///
 /// - `Ok(None)`: fewer than 8 bytes remain; some files carry trailing bytes.
 /// - size 0 means the box runs to `end`.
-/// - a box larger than the region is an error, except `mdat`, which is clamped to
-///   the region (truncated media files are common and still hashable).
-async fn read_header(io: &mut Io, at: u64, end: u64) -> Result<Option<BoxHeader>> {
+/// - a box larger than the region is an error, unless `mdat` clamping is enabled.
+async fn read_header(
+    io: &mut Io,
+    at: u64,
+    end: u64,
+    clamp_truncated_mdat: bool,
+) -> Result<Option<BoxHeader>> {
     let remaining = end - at;
     if remaining < 8 {
         return Ok(None);
@@ -385,14 +456,16 @@ async fn read_header(io: &mut Io, at: u64, end: u64) -> Result<Option<BoxHeader>
             "box size smaller than its header",
         ));
     }
+    let declared_size = size;
     if size > remaining {
-        if ty == MDAT {
+        if ty == MDAT && clamp_truncated_mdat {
             size = remaining;
         } else {
             return Err(Error::invalid_segment(at, "box extends past its container"));
         }
     }
     Ok(Some(BoxHeader {
+        declared_size,
         size,
         header_len,
         ty,
@@ -432,6 +505,19 @@ async fn walk<F>(io: &mut Io, start: u64, end: u64, f: &mut F) -> Result<()>
 where
     F: FnMut(&Node<'_>) -> Result<()> + ?Sized,
 {
+    walk_with_options(io, start, end, f, false).await
+}
+
+async fn walk_with_options<F>(
+    io: &mut Io,
+    start: u64,
+    end: u64,
+    f: &mut F,
+    clamp_truncated_mdat: bool,
+) -> Result<()>
+where
+    F: FnMut(&Node<'_>) -> Result<()> + ?Sized,
+{
     let mut path = String::new();
     let mut levels = vec![Level {
         at: start,
@@ -441,7 +527,7 @@ where
     while let Some(&Level { at, end, mark }) = levels.last() {
         let depth = levels.len() as u32;
         let Some(h) = (if at < end {
-            read_header(io, at, end).await?
+            read_header(io, at, end, clamp_truncated_mdat).await?
         } else {
             None
         }) else {
@@ -525,8 +611,8 @@ where
 }
 
 /// Media type implied by the major brand of a leading `ftyp` box.
-async fn media_type(io: &mut Io, total: u64) -> Result<&'static str> {
-    let Some(h) = read_header(io, 0, total).await? else {
+async fn media_type(io: &mut Io, total: u64, clamp_truncated_mdat: bool) -> Result<&'static str> {
+    let Some(h) = read_header(io, 0, total, clamp_truncated_mdat).await? else {
         return Ok("video/mp4");
     };
     if h.ty != FTYP || h.size < h.header_len as u64 + 4 {
@@ -589,9 +675,12 @@ impl BoxItem {
     }
 }
 
-/// The primary item of a HEIF file (`pitm`), kept with its structure.
-#[derive(Debug, Clone, Copy)]
-struct HeifPrimary(u64);
+/// Container state retained for later XMP lookup and walking.
+#[derive(Debug, Clone, Copy, Default)]
+struct BmffAttachment {
+    options: BmffParseOptions,
+    primary: Option<u64>,
+}
 
 /// The XMP that [`Structure::xmp`] reads; see the module documentation.
 fn xmp_item(s: &Structure) -> Result<Option<&Item>> {
@@ -609,11 +698,13 @@ fn xmp_item(s: &Structure) -> Result<Option<&Item>> {
         return Ok(Some(first));
     }
     let items: Vec<&Item> = s.items_of(ItemKind::Xmp).collect();
-    if let Some(HeifPrimary(primary)) = container_api::attachment::<HeifPrimary>(s) {
+    if let Some(primary) =
+        container_api::attachment::<BmffAttachment>(s).and_then(|attachment| attachment.primary)
+    {
         let describes = |e: &&Item| {
             e.relations()
                 .iter()
-                .any(|r| r.kind() == RelationKind::Describes && r.target() == *primary)
+                .any(|r| r.kind() == RelationKind::Describes && r.target() == primary)
         };
         if let Some(e) = items.iter().copied().find(describes) {
             return Ok(Some(e));
@@ -740,13 +831,21 @@ impl StoreCounts {
     }
 }
 
-async fn parse_with(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Result<Structure> {
+async fn parse_with(
+    handler: Arc<dyn ContainerHandler>,
+    mut io: Io,
+    options: BmffParseOptions,
+) -> Result<Structure> {
     let io = &mut io;
     let total = io.len();
     if total < 8 {
         return Err(Error::InvalidFormat("BMFF too small".into()));
     }
-    let mut b = StructureBuilder::new(handler, media_type(io, total).await?, total);
+    let mut b = StructureBuilder::new(
+        handler,
+        media_type(io, total, options.clamp_truncated_mdat).await?,
+        total,
+    );
     let mut counts = StoreCounts::default();
     // Top-level segments in order (for placing item data), and file-level `meta`
     // boxes (where HEIF items are listed).
@@ -755,11 +854,21 @@ async fn parse_with(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Result<St
 
     let mut at = 0u64;
     while at < total {
-        let Some(h) = read_header(io, at, total).await? else {
+        let Some(h) = read_header(io, at, total, options.clamp_truncated_mdat).await? else {
             // Fewer than 8 bytes cannot be a box: keep them as unnamed trailing data.
             b.push_tail()?;
             break;
         };
+        if h.ty == MDAT && h.declared_size > h.size {
+            b.diagnostic(ParseDiagnostic::warning(
+                "bmff.mdat_truncated",
+                format!(
+                    "mdat declares {} bytes but only {} are available; clamped",
+                    h.declared_size, h.size
+                ),
+                Some(ByteRange::new(at, h.size)?),
+            ));
+        }
         let c = classify(io, at, &h).await?;
         let id = b.push_span(
             c.kind,
@@ -802,9 +911,10 @@ async fn parse_with(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Result<St
             add_item(&mut b, io, &placed, f).await?;
         }
     }
-    if let Some(p) = primary {
-        b.attach(HeifPrimary(p.into()));
-    }
+    b.attach(BmffAttachment {
+        options,
+        primary: primary.map(Into::into),
+    });
     b.finish()
 }
 
@@ -1592,8 +1702,8 @@ async fn assemble<'a>(
 ) -> Result<WritePlan<'a>> {
     let map = Arc::new(map);
     let mut b = PlanBuilder::new(src);
-    if let Some(primary) = container_api::attachment::<HeifPrimary>(src) {
-        b.attach(*primary);
+    if let Some(attachment) = container_api::attachment::<BmffAttachment>(src) {
+        b.attach(*attachment);
     }
     let open_ended = if with_steps {
         open_ended_box(src, io, &ops).await?
@@ -1828,16 +1938,44 @@ mod tests {
     }
 
     #[test]
-    fn mdat_overrun_is_clamped_others_are_errors() {
+    fn mdat_overrun_is_rejected_by_default_and_can_be_clamped() {
         let mut mdat = boxed(b"mdat", b"abcdef");
         mdat[3] = 200; // size larger than the file
         let data = file(&[ftyp(), mdat]);
-        let s = parse(&mut Cursor::new(&data)).unwrap();
+        assert!(parse(&mut Cursor::new(&data)).is_err());
+        let options =
+            ParseOptions::new().set_extension(BmffParseOptions::new().clamp_truncated_mdat());
+        let s = parse_with_options(&mut Cursor::new(&data), options.clone()).unwrap();
         assert_eq!(s.total_size(), data.len() as u64);
+        assert_eq!(s.diagnostics().len(), 1);
+        assert_eq!(s.diagnostics()[0].code(), "bmff.mdat_truncated");
+        assert_eq!(s.diagnostics()[0].range().unwrap().len(), 14);
+        assert!(walk_paths(&s, &data)
+            .iter()
+            .any(|(path, _, _)| path == "/mdat"));
+        let planned = s.plan(&mut Cursor::new(&data), &Updates::new()).unwrap();
+        assert_eq!(planned.diagnostics(), s.diagnostics());
+
+        let mut extended = 1u32.to_be_bytes().to_vec();
+        extended.extend_from_slice(b"mdat");
+        extended.extend_from_slice(&0xffff_ffff_ffff_fff0u64.to_be_bytes());
+        extended.extend_from_slice(b"media");
+        let huge = file(&[ftyp(), extended]);
+        assert!(parse(&mut Cursor::new(&huge)).is_err());
+        let s = parse_with_options(&mut Cursor::new(&huge), options).unwrap();
+        assert_eq!(s.segments().last().unwrap().range().len(), 16 + 5);
+        assert_eq!(s.diagnostics().len(), 1);
 
         let mut moov = boxed(b"moov", b"");
         moov[3] = 200;
         assert!(parse(&mut Cursor::new(file(&[ftyp(), moov]))).is_err());
+        let mut moov = boxed(b"moov", b"");
+        moov[3] = 200;
+        assert!(parse_with_options(
+            &mut Cursor::new(file(&[ftyp(), moov])),
+            ParseOptions::new().set_extension(BmffParseOptions::new().clamp_truncated_mdat(),),
+        )
+        .is_err());
     }
 
     #[test]

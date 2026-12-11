@@ -13,7 +13,7 @@ use crate::{
     container_api::{ReadSeek, DETECT_LEN},
     io::Io,
     task::{block_on, Task},
-    Error, HandlerRegistry, Result, Structure,
+    Error, HandlerRegistry, ParseOptions, Result, Structure,
 };
 
 impl Structure {
@@ -32,9 +32,21 @@ impl Structure {
         src: &mut dyn ReadSeek,
         format: Option<&str>,
     ) -> Result<Structure> {
+        Self::parse_with_options(registry, src, format, ParseOptions::new())
+    }
+
+    /// Parse a complete stream with blocking I/O and container-specific options.
+    ///
+    /// Content detection and format selection follow [`parse`](Self::parse).
+    pub fn parse_with_options(
+        registry: &HandlerRegistry,
+        src: &mut dyn ReadSeek,
+        format: Option<&str>,
+        options: ParseOptions,
+    ) -> Result<Structure> {
         let total = src.seek(SeekFrom::End(0))?;
         block_on(total, src, |mut io| async move {
-            Structure::parse_async(registry, &mut io, format).await
+            Structure::parse_async_with_options(registry, &mut io, format, options).await
         })
     }
 
@@ -50,8 +62,20 @@ impl Structure {
         total: u64,
         format: Option<&'a str>,
     ) -> Task<'a, Structure> {
+        Self::parse_task_with_options(registry, total, format, ParseOptions::new())
+    }
+
+    /// Parse a stream as a caller-driven task with container-specific options.
+    ///
+    /// Format selection and task behavior follow [`parse_task`](Self::parse_task).
+    pub fn parse_task_with_options<'a>(
+        registry: &'a HandlerRegistry,
+        total: u64,
+        format: Option<&'a str>,
+        options: ParseOptions,
+    ) -> Task<'a, Structure> {
         Task::new(total, move |mut io| async move {
-            Structure::parse_async(registry, &mut io, format).await
+            Structure::parse_async_with_options(registry, &mut io, format, options).await
         })
     }
 
@@ -67,6 +91,18 @@ impl Structure {
         io: &mut Io,
         format: Option<&str>,
     ) -> Result<Structure> {
+        Self::parse_async_with_options(registry, io, format, ParseOptions::new()).await
+    }
+
+    /// Parse through `io` with container-specific options.
+    ///
+    /// Format selection and sans-I/O behavior follow [`parse_async`](Self::parse_async).
+    pub async fn parse_async_with_options(
+        registry: &HandlerRegistry,
+        io: &mut Io,
+        format: Option<&str>,
+        options: ParseOptions,
+    ) -> Result<Structure> {
         let len = (DETECT_LEN as u64).min(io.len()) as usize;
         let head = io.fetch(0, len).await?;
         let detected = registry.detect(head);
@@ -81,7 +117,7 @@ impl Structure {
             }
             (None, None) => return Err(Error::UnsupportedFormat),
         };
-        handler.parse_async(io.fork()).await
+        handler.parse_async_with_options(io.fork(), options).await
     }
 }
 

@@ -112,7 +112,7 @@ use asset_io::container_api::{
     BoxFuture, ContainerHandler, FormatSpec, Io, ItemInfo, MetadataSlot,
     PlanBuilder, StructureBuilder, WritePlan,
 };
-use asset_io::{Result, Structure, Updates};
+use asset_io::{ParseDiagnostic, Result, Structure, Updates};
 ```
 
 The core hook is `parse_async(self: Arc<Self>, io: Io)`. Return
@@ -125,6 +125,10 @@ The core hook is `parse_async(self: Arc<Self>, io: Io)`. Return
 4. Add items with `ItemInfo` and their segments or extents.
 5. Call `finish()`, which validates the tiling.
 
+When a handler can recover from malformed input, record a
+`ParseDiagnostic::warning` with `StructureBuilder::diagnostic`; callers can inspect
+it through `Structure::diagnostics()` and choose their own strictness.
+
 Handler code is async but performs no I/O itself; it never constructs or drives a
 `Task`. Blocking, Tokio and caller-driven clients all run the same parser, and the
 blocking `parse` is provided.
@@ -133,6 +137,14 @@ For CPU-only loops that can run beyond a small batch, call `io.yield_now().await
 between bounded batches. This produces `Progress::Yield` without fake reads;
 blocking and Tokio drivers already handle it. Synchronous dependency calls must
 operate only on prefetched, bounded memory, not on the original asset stream.
+
+Parsing defaults should be strict. When a handler needs a container-specific
+parse switch, it can define a typed option and read it from `ParseOptions`; clients
+pass those options to `Structure::parse_with_options`,
+`Structure::parse_async_with_options` or `Structure::parse_task_with_options`.
+Handlers that do not recognize an option ignore it. Recoverable issues are
+available as `Structure::diagnostics()` on successful parses, so clients can
+apply stricter policy without discarding useful structure information.
 
 Attach container-private state with `StructureBuilder::attach`. Hooks read it
 with `container_api::attachment::<T>(&structure)`; `handler(&structure)` and

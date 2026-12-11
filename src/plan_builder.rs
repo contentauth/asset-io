@@ -377,6 +377,9 @@ impl<'s, 'a> PlanBuilder<'s, 'a> {
         let mut b =
             StructureBuilder::new(src.handler().clone(), src.media_type().to_owned(), self.len);
         b.attach_shared(self.attachment.clone());
+        for diagnostic in src.diagnostics() {
+            b.diagnostic(diagnostic.clone());
+        }
         for (i, s) in self.shapes.iter().enumerate() {
             if trailing == Some(i) {
                 b.end_boxes()?;

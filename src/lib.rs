@@ -129,10 +129,11 @@
 //! # API namespaces
 //!
 //! The root exposes the client model, [`HandlerRegistry`], [`Asset`],
-//! [`Structure`], [`Updates`] and [`Sink`], including C2PA geometry and exact
-//! patching. Handler authors use [`container_api`] for handler traits, builders,
-//! metadata-update decisions and container utilities. Built-in factories and
-//! typed options remain under [`containers`].
+//! [`Structure`], [`ParseOptions`], [`ParseDiagnostic`], [`Updates`] and [`Sink`],
+//! including C2PA geometry and exact patching. Handler authors use
+//! [`container_api`] for handler traits, builders, metadata-update decisions and
+//! container utilities. Built-in factories and typed options remain under
+//! [`containers`].
 //!
 //! Advanced clients use [`plan`] for declarative write plans, [`execute`] for
 //! caller-driven execution, [`io`] for async reads and [`task`] for read requests
@@ -178,6 +179,7 @@ mod asset;
 pub mod container_api;
 pub mod containers;
 mod crc;
+mod diagnostic;
 mod embedded;
 mod error;
 pub mod execute;
@@ -188,6 +190,7 @@ pub mod jumbf;
 #[cfg(feature = "memory-mapped")]
 mod mapped;
 mod parse;
+mod parse_options;
 pub mod plan;
 mod plan_builder;
 mod range;
@@ -210,11 +213,13 @@ mod walk;
 mod xmp;
 
 pub use asset::Asset;
+pub use diagnostic::ParseDiagnostic;
 pub use embedded::{EmbeddedAsset, EmbeddedReader, ScanLimits};
 pub use error::{Error, Result};
 pub use item::{Encoding, Extent, Item, ItemCategory, ItemKind, Relation, RelationKind};
 #[cfg(feature = "memory-mapped")]
 pub use mapped::MappedFile;
+pub use parse_options::ParseOptions;
 pub use range::ByteRange;
 pub use registry::HandlerRegistry;
 pub use segment::{labels, Name, Role, Segment, SegmentKind};

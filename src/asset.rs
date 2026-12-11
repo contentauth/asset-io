@@ -24,6 +24,7 @@ use crate::{
     embedded::{EmbeddedAsset, ScanLimits},
     error::{Error, Result},
     item::Item,
+    parse_options::ParseOptions,
     plan::WritePlan,
     range::ByteRange,
     registry::HandlerRegistry,
@@ -138,12 +139,20 @@ impl<S: Read + Seek> Asset<S> {
 
     /// Parse `source` with a handler from `registry`; see [`Structure::parse`].
     /// Format selection is as for [`open`](Self::open).
-    pub fn open_with(
+    pub fn open_with(registry: &HandlerRegistry, source: S, format: Option<&str>) -> Result<Self> {
+        Self::open_with_options(registry, source, format, ParseOptions::new())
+    }
+
+    /// Parse `source` with a handler from `registry` and container-specific options.
+    ///
+    /// Format selection is as for [`open`](Self::open).
+    pub fn open_with_options(
         registry: &HandlerRegistry,
         mut source: S,
         format: Option<&str>,
+        options: ParseOptions,
     ) -> Result<Self> {
-        let structure = Structure::parse(registry, &mut source, format)?;
+        let structure = Structure::parse_with_options(registry, &mut source, format, options)?;
         Ok(Self::from_parts(structure, source))
     }
 
