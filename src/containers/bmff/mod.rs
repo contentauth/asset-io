@@ -61,10 +61,10 @@
 //! # Writing
 //!
 //! `Updates::set_c2pa` writes a `manifest` box: it replaces the existing
-//! `manifest` (or `original`) box in place, or is inserted after `ftyp`. Any
-//! `update` box is dropped, as when a file is re-signed. `remove_c2pa` drops every
-//! C2PA box. XMP follows the same placement rules, and is always written as the
-//! `uuid` box.
+//! `manifest` (or `original`) box in place, or is inserted after `ftyp` (at the
+//! start of the file when `ftyp` is absent). Any `update` box is dropped, as when
+//! a file is re-signed. `remove_c2pa` drops every C2PA box. XMP follows the same
+//! placement rules, and is always written as the `uuid` box.
 //!
 //! HEIF items, whatever their kind, are carried through a write unchanged:
 //! updates do not edit, add or remove them (an XMP item in `mdat` stays as it is
@@ -1419,6 +1419,23 @@ async fn plan<'a>(
     let mut xmp = MetadataSlot::new(updates.xmp());
     let mut ftyp_seen = false;
 
+    if !segs.iter().any(|s| s.name() == Name::FourCC(FTYP)) {
+        if !has_store {
+            if let Some(d) = store.pending() {
+                let op = new_c2pa(d)?;
+                note(&mut map, total, 0, op_len(&op, src)?, 0)?;
+                ops.push(op);
+            }
+        }
+        if !has_xmp {
+            if let Some(d) = xmp.pending() {
+                let op = new_xmp(d)?;
+                note(&mut map, total, 0, op_len(&op, src)?, 0)?;
+                ops.push(op);
+            }
+        }
+    }
+
     for (i, seg) in segs.iter().enumerate() {
         let id = SegmentId::from_index(i)?;
         let (old_len, end) = (seg.range().len(), seg.range().end());
@@ -2343,9 +2360,84 @@ mod tests {
     }
 
     #[test]
-    fn no_ftyp_means_nowhere_to_insert() {
+    fn metadata_without_ftyp_is_inserted_at_start_and_offsets_follow() {
+        let mut body = 1u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&0u32.to_be_bytes());
+        let media_offset = (moov_with(&full(b"stco", 0, 0, &body)).len() + 8) as u32;
+        body[4..].copy_from_slice(&media_offset.to_be_bytes());
+        let f = file(&[
+            moov_with(&full(b"stco", 0, 0, &body)),
+            boxed(b"mdat", b"MEDIA"),
+        ]);
+        let updates = Updates::new()
+            .set_c2pa(b"STORE".to_vec())
+            .set_xmp(b"<x/>".to_vec());
+        let out = rewrite(&f, &updates).unwrap();
+        let s = parse(&mut Cursor::new(&out)).unwrap();
+
+        assert_eq!(s.segments()[0].name(), Name::FourCC(UUID));
+        assert_eq!(s.segments()[1].name(), Name::FourCC(UUID));
+        assert_eq!(s.segments()[2].name(), Name::FourCC(*b"moov"));
+        assert_eq!(
+            s.read_item(
+                &mut Cursor::new(&out),
+                s.items_labelled(ItemKind::C2pa, MANIFEST).next().unwrap()
+            )
+            .unwrap(),
+            b"STORE"
+        );
+        assert_eq!(
+            s.read_item(
+                &mut Cursor::new(&out),
+                s.require_item(ItemKind::Xmp).unwrap()
+            )
+            .unwrap(),
+            b"<x/>"
+        );
+
+        let added = (out.len() - f.len()) as u32;
+        assert_eq!(stco_entry(&out), media_offset + added);
+        assert!(media_at(&out, stco_entry(&out)));
+
+        let replaced = rewrite(
+            &out,
+            &Updates::new()
+                .set_c2pa(b"REPLACED".to_vec())
+                .set_xmp(b"<longer/>".to_vec()),
+        )
+        .unwrap();
+        let replaced_structure = parse(&mut Cursor::new(&replaced)).unwrap();
+        assert_eq!(
+            replaced_structure
+                .read_item(
+                    &mut Cursor::new(&replaced),
+                    replaced_structure
+                        .items_labelled(ItemKind::C2pa, MANIFEST)
+                        .next()
+                        .unwrap()
+                )
+                .unwrap(),
+            b"REPLACED"
+        );
+        assert_eq!(
+            replaced_structure
+                .read_item(
+                    &mut Cursor::new(&replaced),
+                    replaced_structure.require_item(ItemKind::Xmp).unwrap()
+                )
+                .unwrap(),
+            b"<longer/>"
+        );
+        assert!(media_at(&replaced, stco_entry(&replaced)));
+        assert_eq!(
+            rewrite(&replaced, &Updates::new().remove_c2pa().remove_xmp()).unwrap(),
+            f
+        );
+    }
+
+    #[test]
+    fn no_ftyp_without_updates_is_unchanged() {
         let f = file(&[boxed(b"free", b"")]);
-        assert!(rewrite(&f, &Updates::new().set_c2pa(b"S".to_vec())).is_err());
         assert_eq!(rewrite(&f, &Updates::new()).unwrap(), f);
     }
 
