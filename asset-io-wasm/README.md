@@ -123,6 +123,12 @@ const summary = summarize(await parseBlob(wasm, fileInput.files[0]));
 `parseBlob` uses `Blob.slice(...).arrayBuffer()` Promises. It is tested with
 Node's Blob; browser execution is not yet part of the automated checks.
 
+[`demo.html`](demo.html) is a drag-and-drop page that parses a dropped file in
+the browser and shows its summary and C2PA store size. Every read is an async
+`Blob` slice. Build `pkg-web` (add `--features all-formats` for HEIF, WebP, GIF
+and others), then run `python3 -m http.server -d asset-io-wasm 8000` and open
+<http://localhost:8000/demo.html>.
+
 ## Scope and summary schema
 
 This is a proof, not a published package. Web Workers, shared-memory threads
