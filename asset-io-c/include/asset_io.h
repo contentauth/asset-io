@@ -325,7 +325,8 @@ int32_t asset_io_op_read_request(struct AssetIoOp *op,
 
 /**
  * Borrow the pending read's buffer, `*capacity` bytes, to fill in place, then
- * call `asset_io_op_read_commit`. Valid until the commit or the next step.
+ * call `asset_io_op_read_commit`. The library owns it; call this once per read.
+ * Valid until the commit, the next step, or freeing the operation.
  */
 ASSET_IO_API extern uint8_t *asset_io_op_read_buffer(struct AssetIoOp *op, size_t *capacity);
 

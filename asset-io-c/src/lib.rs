@@ -819,7 +819,8 @@ pub extern "C" fn asset_io_op_read_request(
 }
 
 /// Borrow the pending read's buffer, `*capacity` bytes, to fill in place, then
-/// call `asset_io_op_read_commit`. Valid until the commit or the next step.
+/// call `asset_io_op_read_commit`. The library owns it; call this once per read.
+/// Valid until the commit, the next step, or freeing the operation.
 #[no_mangle]
 pub extern "C" fn asset_io_op_read_buffer(op: *mut AssetIoOp, capacity: *mut usize) -> *mut u8 {
     boundary(ptr::null_mut(), || {

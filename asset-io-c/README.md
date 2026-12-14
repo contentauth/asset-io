@@ -185,6 +185,10 @@ asset_io_free(op);
   by filling the borrowed buffer and committing, or by copying with
   `asset_io_op_read_supply`. Fewer than `min` is an unexpected end of the
   source. Stepping with a read pending fails and leaves the read pending.
+  The buffer from `asset_io_op_read_buffer` is memory the library owns and lends
+  you. Write at most `capacity` bytes into it, and call it once per read, since
+  each call zeroes it again. The pointer is invalid after the commit or supply
+  call, the next step, or `asset_io_free(op)`.
 - **WRITE:** the bytes are borrowed until the next step. Each event lies in one
   segment and role; offsets and tags match `asset_io_write_stream`. A patch's
   writes are at absolute offsets of the asset being patched, with the segment
