@@ -863,6 +863,20 @@ pub extern "C" fn asset_io_op_read_supply(op: *mut AssetIoOp, data: *const u8, l
     })
 }
 
+/// End the operation with a host I/O failure: a read or write the caller could
+/// not do. `message` is NUL-terminated UTF-8 and is copied. Later steps and
+/// takes fail with an `Io` error carrying it. Fails if the operation has
+/// already finished or failed.
+#[no_mangle]
+pub extern "C" fn asset_io_op_fail(op: *mut AssetIoOp, message: *const c_char) -> i32 {
+    boundary(-1, || {
+        let mut o = deref_mut_or_return!(op, AssetIoOp, -1);
+        let message = cstr_or_return!(message, -1);
+        ok_or_return!(o.0.fail(io::Error::other(message)).map_err(CoreError), -1);
+        0
+    })
+}
+
 /// The current WRITE event's bytes, borrowed until the next step: `*len` bytes
 /// at absolute `*offset`, in segment `*segment` with `*role` (0=header,
 /// 1=payload, 2=trailer; all ones if unknown). Output pointers other than

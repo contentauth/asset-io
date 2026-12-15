@@ -104,6 +104,14 @@ jobs:
             -Ltarget/debug -lasset_io_c -Wl,-rpath,"$PWD/target/debug" -o target/cpp-smoke
           target/cpp-smoke
 
+      - name: Drive operations with I/O on a worker thread
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror -pthread -Iasset-io-c/include asset-io-c/examples/threaded_ops.c \
+            -Ltarget/debug -lasset_io_c -Wl,-rpath,"$PWD/target/debug" -o target/threaded-ops
+          target/threaded-ops tests/fixtures/Designer.jpeg target/threaded-out.jpg
+          target/threaded-ops tests/fixtures/GreenCat.png target/threaded-out.png png
+          target/threaded-ops tests/fixtures/sample1.heic target/threaded-out.heic
+
   wasm-bindings:
     name: Wasm / JavaScript async I/O
     runs-on: ubuntu-latest

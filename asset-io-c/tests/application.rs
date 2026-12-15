@@ -815,3 +815,79 @@ fn operations_enforce_their_protocol() {
     assert!(error().starts_with("Io"), "{}", error());
     assert_eq!(asset_io_op_step(write.0), -1);
 }
+
+#[test]
+fn a_host_failure_ends_an_operation_with_its_message() {
+    let r = registry();
+    let op = owned(asset_io_op_parse(r.0, ptr::null(), 4));
+    assert_eq!(asset_io_op_step(op.0), ASSET_IO_EVENT_READ);
+    let message = CString::new("disk unplugged").unwrap();
+    assert_eq!(asset_io_op_fail(op.0, message.as_ptr()), 0, "{}", error());
+    // The read is gone, and every later call reports the host's error.
+    assert_eq!(
+        asset_io_op_read_request(op.0, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()),
+        -1
+    );
+    for _ in 0..2 {
+        assert_eq!(asset_io_op_step(op.0), -1);
+        let e = error();
+        assert!(e.starts_with("Io") && e.contains("disk unplugged"), "{e}");
+    }
+    assert!(asset_io_op_take_structure(op.0).is_null());
+    assert!(error().contains("disk unplugged"), "{}", error());
+    // Reporting a failure twice, or without a message, is misuse.
+    assert_eq!(asset_io_op_fail(op.0, message.as_ptr()), -1);
+    assert!(error().contains("already failed"), "{}", error());
+    assert_eq!(asset_io_op_fail(op.0, ptr::null()), -1);
+}
+
+#[test]
+fn operations_outlive_the_handles_and_inputs_they_were_made_from() {
+    let placeholder = c2pa_store(&[&[0; 64]]);
+    let signed = c2pa_store(&[&[7; 64]]);
+    for input in fixtures() {
+        // The registry and format string are released before parsing runs.
+        let format = format_for(input);
+        let r = asset_io_registry_new(1);
+        let parse_op = owned(asset_io_op_parse(
+            r,
+            format.as_ref().map_or(ptr::null(), |f| f.as_ptr()),
+            input.len() as u64,
+        ));
+        drop(format);
+        assert_eq!(asset_io_free(r.cast()), 0);
+        finished(&parse_op, input);
+        let s = asset_io_op_take_structure(parse_op.0);
+        assert!(!s.is_null(), "{}", error());
+
+        // So are the structure and the updates, before the write runs.
+        let u = asset_io_updates_new();
+        assert_eq!(
+            asset_io_updates_metadata(u, 2, 1, placeholder.as_ptr(), placeholder.len()),
+            0
+        );
+        let write_op = owned(asset_io_op_write(s, u));
+        assert_eq!(asset_io_free(u.cast()), 0);
+        assert_eq!(asset_io_free(s.cast()), 0);
+        let mut output = sequential(&finished(&write_op, input));
+        let written = owned(asset_io_op_take_structure(write_op.0));
+
+        // And the store a patch was given.
+        let store = signed.clone();
+        let patch_op = owned(asset_io_op_patch_c2pa(
+            written.0,
+            store.as_ptr(),
+            store.len(),
+        ));
+        drop(store);
+        for (offset, _, _, data) in finished(&patch_op, &output) {
+            let at = offset as usize;
+            output[at..at + data.len()].copy_from_slice(&data);
+        }
+        let patched = parse(&registry(), &output);
+        assert_eq!(
+            bytes(owned(asset_io_metadata_bytes(patched.0, 2)).0),
+            signed
+        );
+    }
+}

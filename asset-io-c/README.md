@@ -197,6 +197,9 @@ asset_io_free(op);
 - **YIELD:** no I/O is needed; step again when convenient.
 - **DONE:** take the result once with `asset_io_op_take_structure` or
   `asset_io_op_take_buffer`. Stepping again returns DONE.
+- **Host failure:** if your read or write fails, call
+  `asset_io_op_fail(op, message)`. Later steps and takes then fail with an
+  `Io` error carrying the message.
 
 Errors are final, except stepping with a read pending. Free an operation at any
 time to cancel it. An operation keeps its own references to the registry,
@@ -204,6 +207,19 @@ structure, updates and patch data, so those handles can be freed while it runs.
 It shares the updates until planning finishes; changing them before then fails
 with `InUse`. An operation may move between threads but must be used by one
 thread at a time; concurrent use fails rather than racing.
+[`examples/threaded_ops.c`](examples/threaded_ops.c) steps operations on one
+thread while a worker thread does every read and write:
+
+```sh
+cc -std=c11 -pthread -Iasset-io-c/include asset-io-c/examples/threaded_ops.c \
+  -Lasset-io-c/target/debug -lasset_io_c -Wl,-rpath,"$PWD/asset-io-c/target/debug" \
+  -o asset-io-c/target/threaded-ops
+asset-io-c/target/threaded-ops tests/fixtures/Designer.jpeg out.jpg
+```
+
+The structure a write or plan returns lists the items it writes before the
+items it keeps, so its item indices can differ from a parse of the output.
+Find items by kind, or parse the output, before using indices from it.
 
 `asset_io_structure_json` returns UTF-8 JSON, **not NUL terminated**. Copy the bytes
 or parse with a length-aware JSON API. Schema version `schema: 1` contains:

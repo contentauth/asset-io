@@ -329,6 +329,20 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
         Err(Error::UnsupportedFormat)
     }
 
+    /// `item`'s content from its stored bytes: what
+    /// [`Structure::read_content`](crate::Structure::read_content) returns. The
+    /// default undoes the item's [transfer encoding](crate::Item::transfer). A
+    /// container whose stored bytes need more than that overrides it: a PDF
+    /// decrypts an encrypted stream before inflating it.
+    fn decode_content(
+        &self,
+        _structure: &Structure,
+        item: &Item,
+        stored: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        item.transfer().decode(stored)
+    }
+
     /// Whether `item`'s bytes may be overwritten in place with `len` bytes (see
     /// [`Structure::patch`](crate::Structure::patch)). The default allows it, as long as
     /// the bytes fit. A container that cannot take a short payload, or an edit at all
