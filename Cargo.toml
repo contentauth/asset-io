@@ -1,7 +1,7 @@
 [workspace]
 members = [".", "asset-io-c"]
 # cargo-fuzz builds the fuzz targets in their own workspace with nightly.
-exclude = ["fuzz"]
+exclude = ["fuzz", "asset-io-wasm"]
 
 # Shared by every crate in the workspace, so they release with one version.
 [workspace.package]
@@ -25,7 +25,7 @@ description = "Streaming, container-agnostic access to media file structure and 
 repository.workspace = true
 keywords = ["asset", "c2pa", "xmp", "jumbf", "metadata"]
 categories = ["multimedia", "parsing"]
-exclude = ["tests/", "fuzz/", "fuzz.sh", "FUZZING_SETUP.md", "Makefile", "asset-io-c/", ".github/", ".vscode/"]
+exclude = ["tests/", "fuzz/", "fuzz.sh", "FUZZING_SETUP.md", "Makefile", "asset-io-c/", "asset-io-wasm/", ".github/", ".vscode/"]
 rust-version.workspace = true
 
 [package.metadata.docs.rs]

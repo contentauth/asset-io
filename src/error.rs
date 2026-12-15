@@ -72,6 +72,11 @@ pub enum Error {
     #[error("limit exceeded: {what} (limit {limit})")]
     LimitExceeded { what: &'static str, limit: u64 },
 
+    /// A caller-driven operation was used out of order: stepped with a read
+    /// pending, asked for a result before finishing, or used after failing.
+    #[error("operation used out of order: {0}")]
+    InvalidState(&'static str),
+
     /// XML parsing error (from quick-xml)
     #[cfg(feature = "xmp")]
     #[error("XML error: {0}")]

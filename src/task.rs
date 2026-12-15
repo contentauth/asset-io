@@ -235,6 +235,23 @@ impl ReadRequest<'_> {
         })
     }
 
+    /// The request detached from the task's borrow, so it can be kept across
+    /// calls (by a driver in another language, say) and filled later.
+    ///
+    /// Fill it, then drop it before resuming the task, as with a borrowed
+    /// request. Resuming while it is still held gives the task no bytes, which
+    /// it reports as an unexpected end of the stream.
+    pub fn into_owned(mut self) -> ReadRequest<'static> {
+        ReadRequest {
+            link: self.link.clone(),
+            offset: self.offset,
+            min_len: self.min_len,
+            window_len: self.window_len,
+            buf: std::mem::take(&mut self.buf),
+            _task: PhantomData,
+        }
+    }
+
     /// Where in the stream the bytes are wanted.
     pub fn offset(&self) -> u64 {
         self.offset
