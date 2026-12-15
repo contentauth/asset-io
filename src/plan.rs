@@ -553,6 +553,7 @@ impl Structure {
         src: &mut dyn crate::handler::ReadSeek,
         updates: &'a crate::Updates,
     ) -> Result<WritePlan<'a>> {
+        self.check_complete()?;
         let plan = self.handler().write_plan(self, src, updates)?;
         check_updates_placed(&plan, updates)?;
         Ok(plan)
@@ -586,6 +587,7 @@ impl Structure {
         updates: &'a crate::Updates,
     ) -> Task<'f, WritePlan<'a>> {
         Task::new(self.total_size(), move |io| async move {
+            self.check_complete()?;
             let plan = self.handler().write_plan_async(self, io, updates).await?;
             check_updates_placed(&plan, updates)?;
             Ok(plan)
@@ -605,6 +607,7 @@ impl Structure {
         updates: Arc<crate::Updates>,
     ) -> Task<'static, WritePlan<'static>> {
         Task::new(self.total_size(), move |io| async move {
+            self.check_complete()?;
             let plan = self.handler().write_plan_async(&self, io, &updates).await?;
             check_updates_placed(&plan, &updates)?;
             Ok(plan.into_owned())

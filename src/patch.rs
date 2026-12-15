@@ -275,6 +275,7 @@ impl Structure {
         item: &Item,
         data: impl Into<Cow<'d, [u8]>>,
     ) -> Result<Patch<'d>> {
+        self.check_complete()?;
         let data = data.into();
         self.handler().check_patch(self, item, data.len())?;
         let capacity = item.len();
@@ -330,6 +331,7 @@ impl Structure {
         item: &Item,
         data: &'d [u8],
     ) -> Result<Patch<'d>> {
+        self.check_complete()?;
         let stored = item.transfer().encode(data)?;
         self.check_exact(item, stored.len())?;
         self.patch_async(io, item, stored).await
@@ -342,6 +344,7 @@ impl Structure {
         io: &mut Io,
         store: &'d [u8],
     ) -> Result<Patch<'d>> {
+        self.check_complete()?;
         let (item, data) = self.c2pa_patch_target_async(io, store).await?;
         let stored = encode_cow(item, data)?;
         self.check_exact(item, stored.len())?;
