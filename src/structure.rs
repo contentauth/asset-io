@@ -613,8 +613,8 @@ impl Structure {
 
     /// [`read_content`](Self::read_content), reading through `io`.
     pub async fn read_content_async(&self, io: &mut Io, item: &Item) -> Result<Vec<u8>> {
-        item.transfer()
-            .decode(self.read_item_async(io, item).await?)
+        let stored = self.read_item_async(io, item).await?;
+        self.handler.decode_content(self, item, stored)
     }
 
     /// The asset's XMP packet, or `None` if it has none. Containers that store XMP
@@ -874,14 +874,16 @@ impl Structure {
 
     /// Read an item's content: [`read_item`](Self::read_item), then the item's
     /// [transfer encoding](Item::transfer) undone. For most items the two are the
-    /// same.
+    /// same. A container whose stored bytes need more than that, such as an
+    /// encrypted PDF stream, decodes them itself; see
+    /// [`ContainerHandler::decode_content`](crate::container_api::ContainerHandler::decode_content).
     pub fn read_content<R: Read + Seek + ?Sized>(
         &self,
         src: &mut R,
         item: &Item,
     ) -> Result<Vec<u8>> {
         let stored = self.read_item(src, item)?;
-        item.transfer().decode(stored)
+        self.handler.decode_content(self, item, stored)
     }
 
     /// Stream a range through a caller-owned buffer; no allocation.

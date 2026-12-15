@@ -43,6 +43,9 @@ crc32fast = { version = "1", optional = true }
 flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
 brotli-decompressor = { version = "5", optional = true, default-features = false, features = ["std"] }
 memmap2 = { version = "0.9", optional = true }
+# PDF decryption and encryption (AES-128 and AES-256 security handlers).
+aes = { version = "0.9", optional = true }
+sha2 = { version = "0.11", optional = true, default-features = false }
 tokio = { version = "1", features = ["io-util"], optional = true, default-features = false }
 
 [dev-dependencies]
@@ -61,7 +64,7 @@ png = []
 bmff = []
 riff = []
 svg = ["dep:quick-xml", "dep:tokio", "quick-xml/async-tokio"]
-pdf = ["flate"]
+pdf = ["flate", "dep:md5", "dep:aes", "dep:sha2"]
 tiff = []
 c2pa = []
 gif = []
