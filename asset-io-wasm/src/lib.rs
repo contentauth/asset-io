@@ -116,23 +116,14 @@ impl JsUpdates {
 #[wasm_bindgen]
 pub struct Operation {
     op: operation::Operation,
-    failure: Option<String>,
 }
 
 impl Operation {
     fn new(op: operation::Operation) -> Self {
-        Self { op, failure: None }
-    }
-
-    fn check(&self) -> Result<(), JsError> {
-        match &self.failure {
-            Some(message) => Err(JsError::new(message)),
-            None => Ok(()),
-        }
+        Self { op }
     }
 
     fn chunk(&self) -> Result<operation::WriteChunk<'_>, JsError> {
-        self.check()?;
         self.op
             .write_data()
             .ok_or_else(|| JsError::new("no write is pending"))
@@ -203,7 +194,6 @@ impl Operation {
     /// Carry on until JavaScript is needed: "read", "write", "yield" or "done".
     /// Errors throw and are final, except stepping with a read pending.
     pub fn step(&mut self) -> Result<String, JsError> {
-        self.check()?;
         Ok(match self.op.step().map_err(js_error)? {
             Event::Read => "read",
             Event::Write => "write",
@@ -227,13 +217,16 @@ impl Operation {
     /// throws and leaves the read pending; fewer than `min_len` is an
     /// unexpected end of the source.
     pub fn supply(&mut self, bytes: &[u8]) -> Result<(), JsError> {
-        self.check()?;
         self.op.supply_read(bytes).map_err(js_error)
     }
 
-    /// Fail the operation with a host I/O error; later calls throw it.
-    pub fn fail(&mut self, message: String) {
-        self.failure = Some(format!("host I/O failed: {message}"));
+    /// End the operation with a host I/O error: a read or write JavaScript
+    /// could not do. Later steps and takes throw it. Throws if the operation
+    /// has already finished or failed.
+    pub fn fail(&mut self, message: String) -> Result<(), JsError> {
+        self.op
+            .fail(std::io::Error::other(message))
+            .map_err(js_error)
     }
 
     /// Where the pending write goes, a bigint: in the output for a write, in
@@ -265,7 +258,6 @@ impl Operation {
     /// Take a finished parse, plan or write's structure, once.
     #[wasm_bindgen(js_name = takeStructure)]
     pub fn take_structure(&mut self) -> Result<JsStructure, JsError> {
-        self.check()?;
         let structure = self.op.take_structure().map_err(js_error)?;
         Ok(JsStructure(Arc::new(structure)))
     }
@@ -273,7 +265,6 @@ impl Operation {
     /// Take a finished read's bytes, once; undefined if the metadata is absent.
     #[wasm_bindgen(js_name = takeBytes)]
     pub fn take_bytes(&mut self) -> Result<Option<Vec<u8>>, JsError> {
-        self.check()?;
         self.op.take_bytes().map_err(js_error)
     }
 }

@@ -105,7 +105,21 @@ enum Phase {
         done: u64,
     },
     Done(Option<Finished>),
-    Failed,
+    /// Failed; with the host's error if the caller reported one.
+    Failed(Option<HostError>),
+}
+
+/// An I/O error the caller reported with [`Operation::fail`], kept so every
+/// later call can report it again.
+struct HostError {
+    kind: std::io::ErrorKind,
+    message: String,
+}
+
+impl HostError {
+    fn error(&self) -> Error {
+        Error::Io(std::io::Error::new(self.kind, self.message.clone()))
+    }
 }
 
 enum Pending {
@@ -183,7 +197,8 @@ enum Flow<T> {
 ///   [`take_bytes`](Self::take_bytes).
 ///
 /// Errors are final, except stepping with a read still pending, which leaves the
-/// read pending.
+/// read pending. If the caller's own I/O fails, report it with
+/// [`fail`](Self::fail) so the operation ends with that error.
 pub struct Operation {
     phase: Phase,
     pending: Pending,
@@ -292,8 +307,35 @@ impl Operation {
         op
     }
 
-    fn fail(&mut self, e: Error) -> Error {
-        self.phase = Phase::Failed;
+    /// End the operation with an I/O error of the caller's: a read or write it
+    /// could not do. Every later [`step`](Self::step) and `take_*` returns that
+    /// error as [`Error::Io`]. Fails if the operation has already finished or
+    /// failed.
+    pub fn fail(&mut self, error: std::io::Error) -> Result<()> {
+        match self.phase {
+            Phase::Done(_) => Err(Error::InvalidState("the operation has already finished")),
+            Phase::Failed(_) => Err(Error::InvalidState("the operation has already failed")),
+            _ => {
+                self.phase = Phase::Failed(Some(HostError {
+                    kind: error.kind(),
+                    message: error.to_string(),
+                }));
+                self.pending = Pending::None;
+                self.current = Current::None;
+                Ok(())
+            }
+        }
+    }
+
+    fn failure(e: &Option<HostError>) -> Error {
+        e.as_ref().map_or(
+            Error::InvalidState("the operation has already failed"),
+            HostError::error,
+        )
+    }
+
+    fn fail_with(&mut self, e: Error) -> Error {
+        self.phase = Phase::Failed(None);
         self.pending = Pending::None;
         self.current = Current::None;
         e
@@ -340,7 +382,7 @@ impl Operation {
                         next: 0,
                         done: 0,
                     },
-                    Err(e) => return Err(self.fail(e)),
+                    Err(e) => return Err(self.fail_with(e)),
                 },
                 Phase::Plan { task, execute } => match Self::resume(task, &mut self.pending) {
                     Ok(Flow::Event(event)) => return Ok(event),
@@ -350,7 +392,7 @@ impl Operation {
                     Ok(Flow::Done(plan)) => {
                         Phase::Done(Some(Finished::Structure(plan.into_structure())))
                     }
-                    Err(e) => return Err(self.fail(e)),
+                    Err(e) => return Err(self.fail_with(e)),
                 },
                 Phase::Execute(execution) => {
                     let mut tags = Vec::new();
@@ -370,7 +412,7 @@ impl Operation {
                         Ok(Action::Read { offset, buf }) => Some(Some((offset, buf.len()))),
                         Ok(Action::Write(_)) => Some(None),
                         Ok(Action::Done) => None,
-                        Err(e) => return Err(self.fail(e)),
+                        Err(e) => return Err(self.fail_with(e)),
                     };
                     drop(sink);
                     match action {
@@ -384,7 +426,7 @@ impl Operation {
                             self.current = Current::Execute(0);
                             return Ok(Event::Write);
                         }
-                        None => match std::mem::replace(&mut self.phase, Phase::Failed) {
+                        None => match std::mem::replace(&mut self.phase, Phase::Failed(None)) {
                             Phase::Execute(execution) => {
                                 let output = (*execution).into_plan().into_structure();
                                 Phase::Done(Some(Finished::Structure(output)))
@@ -435,9 +477,7 @@ impl Operation {
                     return Ok(Event::Write);
                 }
                 Phase::Done(_) => return Ok(Event::Done),
-                Phase::Failed => {
-                    return Err(Error::InvalidState("the operation has already failed"))
-                }
+                Phase::Failed(e) => return Err(Self::failure(e)),
             };
             self.phase = next;
         }
@@ -520,7 +560,7 @@ impl Operation {
                         std::io::ErrorKind::UnexpectedEof,
                         "read supplied fewer or more bytes than requested",
                     ));
-                    return Err(self.fail(e));
+                    return Err(self.fail_with(e));
                 }
                 if let Some(data) = data {
                     self.read_buffer()?.copy_from_slice(data);
@@ -555,6 +595,7 @@ impl Operation {
         match &mut self.phase {
             Phase::Done(result @ Some(_)) => Ok(result),
             Phase::Done(None) => Err(Error::InvalidState("the operation has no result to take")),
+            Phase::Failed(e) => Err(Self::failure(e)),
             _ => Err(Error::InvalidState("the operation has not finished")),
         }
     }
@@ -609,4 +650,44 @@ fn locate(structure: Option<&Structure>, offset: u64) -> (Option<SegmentId>, Opt
         .find(|(_, r)| r.offset() <= offset && offset < r.end())
         .map(|(role, _)| role);
     (SegmentId::from_index(index).ok(), role)
+}
+
+#[cfg(all(test, feature = "jpeg"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_failure_ends_the_operation_with_its_error() {
+        let mut op = Operation::parse(HandlerRegistry::builtin(), 4, None);
+        assert_eq!(op.step().unwrap(), Event::Read);
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "disk gone");
+        op.fail(denied).unwrap();
+        assert!(op.read_request().is_none());
+        for _ in 0..2 {
+            assert!(matches!(
+                op.step(),
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied
+                    && e.to_string() == "disk gone"
+            ));
+        }
+        assert!(matches!(op.take_structure(), Err(Error::Io(_))));
+        assert!(matches!(
+            op.fail(std::io::Error::other("again")),
+            Err(Error::InvalidState(_))
+        ));
+
+        let jpeg = [0xff, 0xd8, 0xff, 0xd9];
+        let mut done = Operation::parse(HandlerRegistry::builtin(), 4, None);
+        while done.step().unwrap() == Event::Read {
+            let req = done.read_request().unwrap();
+            let at = req.offset as usize;
+            done.supply_read(&jpeg[at..(at + req.max_len).min(4)])
+                .unwrap();
+        }
+        assert!(matches!(
+            done.fail(std::io::Error::other("late")),
+            Err(Error::InvalidState(_))
+        ));
+        assert!(done.take_structure().is_ok());
+    }
 }

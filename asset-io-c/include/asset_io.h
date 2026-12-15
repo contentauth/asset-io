@@ -345,6 +345,14 @@ int32_t asset_io_op_read_supply(struct AssetIoOp *op,
                                 size_t len);
 
 /**
+ * End the operation with a host I/O failure: a read or write the caller could
+ * not do. `message` is NUL-terminated UTF-8 and is copied. Later steps and
+ * takes fail with an `Io` error carrying it. Fails if the operation has
+ * already finished or failed.
+ */
+ASSET_IO_API extern int32_t asset_io_op_fail(struct AssetIoOp *op, const char *message);
+
+/**
  * The current WRITE event's bytes, borrowed until the next step: `*len` bytes
  * at absolute `*offset`, in segment `*segment` with `*role` (0=header,
  * 1=payload, 2=trailer; all ones if unknown). Output pointers other than
