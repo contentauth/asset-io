@@ -858,6 +858,7 @@ mod tests {
                     req.buffer().extend_from_slice(&svg.as_bytes()[start..end]);
                 }
                 Progress::Done(result) => break result,
+                Progress::Yield => {}
             }
         };
 

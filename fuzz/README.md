@@ -18,7 +18,7 @@ This directory contains fuzzing infrastructure for `asset-io` using `cargo-fuzz`
 ## Fuzz Targets
 
 ### `fuzz_parse` - General File Parsing
-Tests the core parsing logic across all supported formats (JPEG, PNG, BMFF, RIFF, SVG, PDF).
+Tests the core parsing logic across all enabled formats, including ZIP32/ZIP64.
 This is the most important target as it exercises the attack surface of untrusted file input.
 
 **What it tests:**
@@ -77,6 +77,14 @@ cargo +nightly fuzz run fuzz_parse fuzz/corpus/fuzz_parse/sample1.png
 ## Adding Corpus Seeds
 
 Good corpus seeds help fuzzing find issues faster:
+
+The committed ZIP seeds cover ZIP32/ZIP64, compressed members, directory
+entries, signed/unsigned data descriptors, manifest embedding, overlaps and
+missing ZIP64 fields. Regenerate them with:
+
+```bash
+cargo test --features zip --lib regenerate_zip_fuzz_seeds -- --ignored
+```
 
 ```bash
 # Add JPEG files

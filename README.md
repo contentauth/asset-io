@@ -71,9 +71,13 @@ for formats without a signature.
 
 The main types:
 
-- **`Asset`**: a parsed file with its blocking stream. Start here.
+- **`Asset<S>`**: a parsed file with an optional source. Blocking methods require
+  `Read + Seek`; caller-driven tasks impose no requirements on `S`.
+  `Asset<()>` holds no source. Start here.
+- **`tokio::Asset<S>`**: async stream conveniences over the same representation,
+  enabled by the optional `tokio` feature.
 - **`Structure`**: segments, items and byte ranges, without owning the bytes.
-  Use it for async I/O, write planning and hash geometry.
+  Use it for custom I/O, write planning and hash geometry.
 - **`Updates`**: XMP and C2PA manifest store changes. `write` returns the output's structure;
   `plan` computes it without writing.
 - **`HandlerRegistry`**: built-in and custom handlers. Libraries should accept a
@@ -96,6 +100,7 @@ Each feature enables one built-in handler that reads and updates metadata.
 | `tiff` | TIFF, BigTIFF, DNG; ARW and NEF read-only | Data | [Append-only IFD updates](https://github.com/contentauth/asset-io/blob/main/src/containers/tiff/README.md) |
 | `gif` | GIF | Box | [Application extensions](https://github.com/contentauth/asset-io/blob/main/src/containers/gif/mod.rs) |
 | `id3` | MP3, FLAC | Data | [Leading ID3v2.3/2.4 tag](https://github.com/contentauth/asset-io/blob/main/src/containers/id3/mod.rs) |
+| `zip` | ZIP, EPUB, Office, OpenDocument, OpenXPS | Collection | [Stored manifest and collection-hash ranges](docs/guide.md#zip-collection-hashes); no codecs |
 | `svg` | SVG | Data | Splices metadata without re-serializing |
 | `pdf` | PDF 1.0–2.0 | — | [Incremental updates](https://github.com/contentauth/asset-io/blob/main/src/containers/pdf/README.md) |
 | `c2pa` | C2PA sidecars (`.c2pa`) | — | [Whole-file manifest store](https://github.com/contentauth/asset-io/blob/main/src/containers/c2pa/README.md) |
@@ -131,6 +136,8 @@ cargo run --example tokio_client --features all-formats,tokio -- inspect photo.j
   writing, testing and adding format handlers
 - [C bindings](https://github.com/contentauth/asset-io/blob/main/asset-io-c/README.md) for C, C++, Python and Swift,
   built from this repository
+- [Wasm/JavaScript proof](https://github.com/contentauth/asset-io/blob/main/asset-io-wasm/README.md):
+  parsing, writing and patching with JavaScript's own async I/O
 - [Release notes](https://github.com/contentauth/asset-io/blob/main/CHANGELOG.md)
 
 ## Contributions and feedback

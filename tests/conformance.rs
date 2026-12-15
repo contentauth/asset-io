@@ -20,7 +20,8 @@
     feature = "bmff",
     feature = "riff",
     feature = "svg",
-    feature = "pdf"
+    feature = "pdf",
+    feature = "zip"
 ))]
 
 use std::{fs, path::PathBuf};
@@ -53,10 +54,18 @@ fn every_fixture_conforms_to_its_handler() {
         if bytes.len() > 16 * 1024 * 1024 {
             continue;
         }
-        Conformance::new(handler.clone())
+        let checks = Conformance::new(handler.clone())
             .c2pa(Some(c2pa_store_of_len(2048)))
-            .mutations(small)
-            .check(&path.display().to_string(), &bytes);
+            .mutations(small);
+        #[cfg(feature = "zip")]
+        let checks = if handler.id() == asset_io::containers::zip::ID {
+            checks
+                .xmp(None)
+                .patch_exclusions(asset_io::containers::zip::manifest_mutable_ranges)
+        } else {
+            checks
+        };
+        checks.check(&path.display().to_string(), &bytes);
         checked += 1;
     }
     assert!(checked > 0, "no fixtures were checked");

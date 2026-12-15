@@ -23,8 +23,9 @@ use std::{
 };
 
 use asset_io::{
-    container_api::MetadataUpdate, HandlerRegistry, Name, Relation, Role, SegmentId, Structure,
-    TransferEncoding, Updates,
+    container_api::MetadataUpdate,
+    operation::{Event, Operation},
+    HandlerRegistry, Name, Relation, Role, SegmentId, Structure, TransferEncoding, Updates,
 };
 use cimpl::{
     box_tracked, bytes_or_return, cstr_or_return, deref_mut_or_return, deref_or_return,
@@ -47,8 +48,9 @@ pub struct AssetIoAsset {
 }
 /// Opaque immutable structure snapshot, independent of its asset/updates.
 pub struct AssetIoStructure(Arc<Structure>);
-/// Opaque update builder. Defaults to keeping all metadata.
-pub struct AssetIoUpdates(Updates);
+/// Opaque update builder. Defaults to keeping all metadata. Operations share it
+/// until they finish planning; changing it meanwhile fails with `InUse`.
+pub struct AssetIoUpdates(Arc<Updates>);
 /// Opaque owned bytes (also used for UTF-8 JSON, without a terminating NUL).
 pub struct AssetIoBuffer(Vec<u8>);
 
@@ -474,7 +476,17 @@ pub extern "C" fn asset_io_item_jumbf_type(
 #[no_mangle]
 pub extern "C" fn asset_io_updates_new() -> *mut AssetIoUpdates {
     boundary(ptr::null_mut(), || {
-        box_tracked!(AssetIoUpdates(Updates::new()))
+        box_tracked!(AssetIoUpdates(Arc::new(Updates::new())))
+    })
+}
+
+/// The updates to change, unless an operation still shares them.
+fn updates_mut(updates: &mut Arc<Updates>) -> Result<&mut Updates, cimpl::Error> {
+    Arc::get_mut(updates).ok_or_else(|| {
+        cimpl::Error::new(
+            "InUse",
+            "the updates are in use by an operation that has not finished planning",
+        )
     })
 }
 
@@ -494,13 +506,14 @@ pub extern "C" fn asset_io_updates_metadata(
             invalid("invalid metadata kind/action").set_last();
             return -1;
         }
+        let u = ok_or_return!(updates_mut(&mut u.0), -1);
         let data = if action == 1 && len != 0 {
             bytes_or_return!(data, len, "data", -1).to_vec()
         } else {
             Vec::new()
         };
-        let old = std::mem::take(&mut u.0);
-        u.0 = match (kind, action) {
+        let old = std::mem::take(u);
+        *u = match (kind, action) {
             (1, 0) => old.keep_xmp(),
             (1, 1) => old.set_xmp(data),
             (1, 2) => old.remove_xmp(),
@@ -518,7 +531,8 @@ pub extern "C" fn asset_io_updates_metadata(
 pub extern "C" fn asset_io_updates_remove_all(updates: *mut AssetIoUpdates) -> i32 {
     boundary(-1, || {
         let mut u = deref_mut_or_return!(updates, AssetIoUpdates, -1);
-        u.0 = Updates::remove_all();
+        let u = ok_or_return!(updates_mut(&mut u.0), -1);
+        *u = Updates::remove_all();
         0
     })
 }
@@ -528,11 +542,12 @@ pub extern "C" fn asset_io_updates_remove_all(updates: *mut AssetIoUpdates) -> i
 pub extern "C" fn asset_io_updates_as_update(updates: *mut AssetIoUpdates) -> i32 {
     boundary(-1, || {
         let mut u = deref_mut_or_return!(updates, AssetIoUpdates, -1);
-        if !matches!(u.0.c2pa(), MetadataUpdate::Set(_)) {
+        let u = ok_or_return!(updates_mut(&mut u.0), -1);
+        if !matches!(u.c2pa(), MetadataUpdate::Set(_)) {
             invalid("set the C2PA store before as_update").set_last();
             return -1;
         }
-        u.0 = std::mem::take(&mut u.0).as_update();
+        *u = std::mem::take(u).as_update();
         0
     })
 }
@@ -622,6 +637,294 @@ fn deliver(
             "chunk callback failed",
         )))
     }
+}
+
+// ----------------------------------------------------------------------------
+// Caller-driven operations
+// ----------------------------------------------------------------------------
+
+/// `asset_io_op_step`: supply source bytes (see `asset_io_op_read_request`).
+pub const ASSET_IO_EVENT_READ: i32 = 1;
+/// `asset_io_op_step`: consume output bytes (see `asset_io_op_write_data`).
+pub const ASSET_IO_EVENT_WRITE: i32 = 2;
+/// `asset_io_op_step`: no I/O needed; step again when convenient.
+pub const ASSET_IO_EVENT_YIELD: i32 = 3;
+/// `asset_io_op_step`: finished; take the result, if any.
+pub const ASSET_IO_EVENT_DONE: i32 = 4;
+
+/// Opaque caller-driven operation: parsing, reading, planning, writing or
+/// patching, with every byte of I/O done by the caller (see README).
+pub struct AssetIoOp(Operation);
+
+fn op(operation: Operation) -> *mut AssetIoOp {
+    box_tracked!(AssetIoOp(operation))
+}
+
+/// Parse a source of `size` bytes, with every read done by the caller. NULL
+/// format detects. Result: `asset_io_op_take_structure`.
+#[no_mangle]
+pub extern "C" fn asset_io_op_parse(
+    registry: *mut AssetIoRegistry,
+    format: *const c_char,
+    size: u64,
+) -> *mut AssetIoOp {
+    boundary(ptr::null_mut(), || {
+        let r = deref_or_return!(registry, AssetIoRegistry, ptr::null_mut());
+        let format = if format.is_null() {
+            None
+        } else {
+            Some(cstr_or_return!(format, ptr::null_mut()))
+        };
+        op(Operation::parse(Arc::clone(&r.0), size, format))
+    })
+}
+
+/// Read an item by declaration-order index; decoded as for `asset_io_item_bytes`.
+/// Result: `asset_io_op_take_buffer`.
+#[no_mangle]
+pub extern "C" fn asset_io_op_item_bytes(
+    structure: *mut AssetIoStructure,
+    index: usize,
+    decoded: u32,
+) -> *mut AssetIoOp {
+    boundary(ptr::null_mut(), || {
+        let s = Arc::clone(&deref_or_return!(structure, AssetIoStructure, ptr::null_mut()).0);
+        if s.items().nth(index).is_none() {
+            invalid("item index out of range").set_last();
+            return ptr::null_mut();
+        }
+        if decoded > 1 {
+            invalid("decoded must be 0 or 1").set_last();
+            return ptr::null_mut();
+        }
+        let operation = ok_or_return!(
+            Operation::read_item(s, index, decoded == 1).map_err(CoreError),
+            ptr::null_mut()
+        );
+        op(operation)
+    })
+}
+
+/// Read the logical C2PA manifest store, as `asset_io_metadata_bytes` kind 2.
+/// Result: `asset_io_op_take_buffer` (NotFound when absent).
+#[no_mangle]
+pub extern "C" fn asset_io_op_c2pa_store(structure: *mut AssetIoStructure) -> *mut AssetIoOp {
+    boundary(ptr::null_mut(), || {
+        let s = Arc::clone(&deref_or_return!(structure, AssetIoStructure, ptr::null_mut()).0);
+        op(Operation::c2pa_store(s))
+    })
+}
+
+fn plan_op(
+    structure: *mut AssetIoStructure,
+    updates: *mut AssetIoUpdates,
+    execute: bool,
+) -> *mut AssetIoOp {
+    let s = Arc::clone(&deref_or_return!(structure, AssetIoStructure, ptr::null_mut()).0);
+    let u = Arc::clone(&deref_or_return!(updates, AssetIoUpdates, ptr::null_mut()).0);
+    op(if execute {
+        Operation::write(s, u)
+    } else {
+        Operation::plan(s, u)
+    })
+}
+
+/// Plan the output of `updates`, reading the source as needed.
+/// Result: `asset_io_op_take_structure` (the planned output).
+#[no_mangle]
+pub extern "C" fn asset_io_op_plan(
+    structure: *mut AssetIoStructure,
+    updates: *mut AssetIoUpdates,
+) -> *mut AssetIoOp {
+    boundary(ptr::null_mut(), || plan_op(structure, updates, false))
+}
+
+/// Write the asset with `updates` applied: READ events ask for source bytes,
+/// WRITE events give the output in order from offset 0, tagged with its segment
+/// and role. Result: `asset_io_op_take_structure` (the output).
+#[no_mangle]
+pub extern "C" fn asset_io_op_write(
+    structure: *mut AssetIoStructure,
+    updates: *mut AssetIoUpdates,
+) -> *mut AssetIoOp {
+    boundary(ptr::null_mut(), || plan_op(structure, updates, true))
+}
+
+/// Fill the C2PA store's placeholder in place with the whole `store` (copied):
+/// READ events ask for bytes of the asset, WRITE events give bytes to write at
+/// absolute offsets of the same asset, tagged with the segment and role of
+/// their first byte. Fails, before any WRITE, if the store does not fit
+/// exactly. No result.
+#[no_mangle]
+pub extern "C" fn asset_io_op_patch_c2pa(
+    structure: *mut AssetIoStructure,
+    store: *const u8,
+    len: usize,
+) -> *mut AssetIoOp {
+    boundary(ptr::null_mut(), || {
+        let s = Arc::clone(&deref_or_return!(structure, AssetIoStructure, ptr::null_mut()).0);
+        let store = if len == 0 {
+            Vec::new()
+        } else {
+            bytes_or_return!(store, len, "store", ptr::null_mut()).to_vec()
+        };
+        op(Operation::patch_c2pa_store(s, store))
+    })
+}
+
+/// Advance an operation. Returns an ASSET_IO_EVENT_* value, or -1 on error.
+/// Errors are final, except stepping with a read still pending.
+#[no_mangle]
+pub extern "C" fn asset_io_op_step(op: *mut AssetIoOp) -> i32 {
+    boundary(-1, || {
+        let mut o = deref_mut_or_return!(op, AssetIoOp, -1);
+        match ok_or_return!(o.0.step().map_err(CoreError), -1) {
+            Event::Read => ASSET_IO_EVENT_READ,
+            Event::Write => ASSET_IO_EVENT_WRITE,
+            Event::Done => ASSET_IO_EVENT_DONE,
+            _ => ASSET_IO_EVENT_YIELD,
+        }
+    })
+}
+
+/// The pending read: offset, fewest bytes the operation can go on with, and most
+/// it wants. Output pointers may be NULL.
+#[no_mangle]
+pub extern "C" fn asset_io_op_read_request(
+    op: *mut AssetIoOp,
+    offset: *mut u64,
+    min_len: *mut usize,
+    max_len: *mut usize,
+) -> i32 {
+    boundary(-1, || {
+        let o = deref_mut_or_return!(op, AssetIoOp, -1);
+        let req = ok_or_return!(
+            o.0.read_request()
+                .ok_or_else(|| invalid("no read is pending")),
+            -1
+        );
+        unsafe {
+            if !offset.is_null() {
+                *offset = req.offset;
+            }
+            if !min_len.is_null() {
+                *min_len = req.min_len;
+            }
+            if !max_len.is_null() {
+                *max_len = req.max_len;
+            }
+        }
+        0
+    })
+}
+
+/// Borrow the pending read's buffer, `*capacity` bytes, to fill in place, then
+/// call `asset_io_op_read_commit`. The library owns it; call this once per read.
+/// Valid until the commit, the next step, or freeing the operation.
+#[no_mangle]
+pub extern "C" fn asset_io_op_read_buffer(op: *mut AssetIoOp, capacity: *mut usize) -> *mut u8 {
+    boundary(ptr::null_mut(), || {
+        ptr_or_return!(capacity, ptr::null_mut());
+        unsafe {
+            *capacity = 0;
+        }
+        let mut o = deref_mut_or_return!(op, AssetIoOp, ptr::null_mut());
+        let buf = ok_or_return!(o.0.read_buffer().map_err(CoreError), ptr::null_mut());
+        unsafe {
+            *capacity = buf.len();
+        }
+        buf.as_mut_ptr()
+    })
+}
+
+/// Complete the pending read with the first `len` bytes of its buffer. Fewer
+/// than the minimum is an unexpected end of the source.
+#[no_mangle]
+pub extern "C" fn asset_io_op_read_commit(op: *mut AssetIoOp, len: usize) -> i32 {
+    boundary(-1, || {
+        let mut o = deref_mut_or_return!(op, AssetIoOp, -1);
+        ok_or_return!(o.0.commit_read(len).map_err(CoreError), -1);
+        0
+    })
+}
+
+/// Complete the pending read by copying `len` bytes from `data`.
+#[no_mangle]
+pub extern "C" fn asset_io_op_read_supply(op: *mut AssetIoOp, data: *const u8, len: usize) -> i32 {
+    boundary(-1, || {
+        let mut o = deref_mut_or_return!(op, AssetIoOp, -1);
+        let data = if len == 0 {
+            &[]
+        } else {
+            bytes_or_return!(data, len, "data", -1)
+        };
+        ok_or_return!(o.0.supply_read(data).map_err(CoreError), -1);
+        0
+    })
+}
+
+/// The current WRITE event's bytes, borrowed until the next step: `*len` bytes
+/// at absolute `*offset`, in segment `*segment` with `*role` (0=header,
+/// 1=payload, 2=trailer; all ones if unknown). Output pointers other than
+/// `len` may be NULL.
+#[no_mangle]
+pub extern "C" fn asset_io_op_write_data(
+    op: *mut AssetIoOp,
+    len: *mut usize,
+    offset: *mut u64,
+    segment: *mut usize,
+    role: *mut u32,
+) -> *const u8 {
+    boundary(ptr::null(), || {
+        ptr_or_return!(len, ptr::null());
+        unsafe {
+            *len = 0;
+        }
+        let o = deref_mut_or_return!(op, AssetIoOp, ptr::null());
+        let chunk = ok_or_return!(
+            o.0.write_data()
+                .ok_or_else(|| invalid("no write is pending")),
+            ptr::null()
+        );
+        unsafe {
+            *len = chunk.data.len();
+            if !offset.is_null() {
+                *offset = chunk.offset;
+            }
+            if !segment.is_null() {
+                *segment = chunk.segment.map_or(usize::MAX, SegmentId::index);
+            }
+            if !role.is_null() {
+                *role = chunk.role.map_or(u32::MAX, self::role);
+            }
+        }
+        chunk.data.as_ptr()
+    })
+}
+
+/// Take a finished parse, plan or write's structure, once.
+#[no_mangle]
+pub extern "C" fn asset_io_op_take_structure(op: *mut AssetIoOp) -> *mut AssetIoStructure {
+    boundary(ptr::null_mut(), || {
+        let mut o = deref_mut_or_return!(op, AssetIoOp, ptr::null_mut());
+        let s = ok_or_return!(o.0.take_structure().map_err(CoreError), ptr::null_mut());
+        box_tracked!(AssetIoStructure(Arc::new(s)))
+    })
+}
+
+/// Take a finished read's bytes, once. NotFound if the metadata is absent.
+#[no_mangle]
+pub extern "C" fn asset_io_op_take_buffer(op: *mut AssetIoOp) -> *mut AssetIoBuffer {
+    boundary(ptr::null_mut(), || {
+        let mut o = deref_mut_or_return!(op, AssetIoOp, ptr::null_mut());
+        match ok_or_return!(o.0.take_bytes().map_err(CoreError), ptr::null_mut()) {
+            Some(bytes) => buffer(bytes),
+            None => {
+                cimpl::Error::new("NotFound", "metadata is absent").set_last();
+                ptr::null_mut()
+            }
+        }
+    })
 }
 
 /// Borrow buffer storage until free. out_len is required and zeroed on handle failure.

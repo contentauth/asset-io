@@ -57,6 +57,9 @@ pub mod svg;
 #[cfg(feature = "tiff")]
 #[cfg_attr(docsrs, doc(cfg(feature = "tiff")))]
 pub mod tiff;
+#[cfg(feature = "zip")]
+#[cfg_attr(docsrs, doc(cfg(feature = "zip")))]
+pub mod zip;
 
 /// Add the handler of every enabled format to `registry`.
 ///
@@ -84,6 +87,8 @@ pub(crate) fn register_builtin(registry: &mut HandlerRegistry) {
     registry.add_arc(gif::handler());
     #[cfg(feature = "id3")]
     registry.add_arc(id3::handler());
+    #[cfg(feature = "zip")]
+    registry.add_arc(zip::handler());
     #[cfg(feature = "tiff")]
     registry.add_arc(tiff::readonly_handler());
 }

@@ -63,10 +63,21 @@ here; interpreting it does not.
 
 ## Opening assets
 
-`Asset` pairs a `Structure` with the stream it was parsed from, so its reads,
-writes and patches need no source argument. It dereferences to its `Structure`.
-Its source may be owned (`File`) or borrowed (`&mut File`), and must not change
-while the structure is in use.
+`Asset<S>` pairs a `Structure` with an optional source and dereferences to its
+`Structure`. `S` has no required traits: it can be an owned stream, a borrowed
+stream, a foreign-language handle or an application-defined identifier.
+`Asset<()>` holds no source. The supplied bytes must match the parsed source,
+which must not change while the structure is in use.
+
+Blocking reads, writes and patches need no source argument and require the
+appropriate `Read`, `Seek` and `Write` traits on `S`. Caller-driven task methods
+never access `S` and require none of those traits.
+
+`Asset<S>` is `Sync` when `S: Send`, so it can be shared through an `Arc`. Any
+number of threads can drive tasks on a shared asset at once. Blocking calls hold
+the source exclusively: a second blocking call on the same asset while one runs,
+from another thread or from inside a sink, fails with `Error::Io` instead of
+waiting.
 
 - `Asset::open(source, format)` uses the built-in handlers of the enabled features.
 - `Asset::open_with(&registry, source, format)` takes a `HandlerRegistry`.
@@ -203,7 +214,56 @@ let boxes = asset.c2pa_boxes()?;
 `c2pa_data_hash_exclusions(item)` returns the ranges a `c2pa.hash.data` excludes,
 checked, sorted and merged. The default excludes the whole segments carrying the
 store (JPEG APP11, PNG `caBX` with its CRC). RIFF keeps alignment padding hashed;
-SVG excludes only the base64 text. ISO BMFF and PDF return `UnsupportedFeature`.
+SVG excludes only the base64 text. ISO BMFF, PDF and ZIP return `UnsupportedFeature`.
+
+### ZIP collection hashes
+
+The `zip` feature supports single-disk ZIP32/ZIP64 archives and their ZIP-based
+formats. It reads framing only: ordinary compressed/encrypted members are never
+decoded, and their local headers, content and data descriptors copy through
+byte-for-byte. The C2PA entry is stored, unencrypted, with flags zero at
+`META-INF/content_credential.c2pa`.
+
+ZIP requires a collection data hash, not a data or box hash:
+
+```rust,ignore
+use asset_io::containers::zip;
+
+// These accessors also work on the output of write_plan(), before writing.
+for (path, range) in zip::entry_ranges(&structure)? {
+    // Hash the entire range; URL-encode `path` as needed for the collection URI.
+    // Directory entries are included; the manifest entry is excluded.
+}
+for range in zip::central_directory_ranges(&structure)? {
+    // Feed each range, in order, to one central-directory hash.
+}
+```
+
+The central-directory ranges include all central headers, the end records
+(including ZIP64 when present), and the archive comment. Only the manifest's
+central-directory CRC is skipped. Write a zero-filled manifest of the final
+length, compute these hashes, then fill it with `patch_exact`. Both manifest
+CRCs are repaired; collection-hashed bytes stay unchanged.
+
+Duplicate/unsafe paths, overlapping entries and inconsistent headers are errors.
+Split archives, encrypted/signed central directories and legacy non-UTF-8
+filenames are unsupported. Unicode filenames must set the ZIP UTF-8 flag.
+No decompression dependencies are needed.
+
+asset-io parses the central directory and validates each local header against
+it (name, Unicode path, method, flags, CRC and sizes) itself, and writes the
+manifest's headers directly. Separate local/directory windows avoid repeated
+seeks for small members. Write plans borrow the manifest and copy unchanged
+compressed/encrypted members without buffering their contents. `crc32fast`
+computes the manifest CRC and repairs CRCs when patching a placeholder; it is
+the feature's only dependency. ZIP64 extensible end metadata is limited to
+65,535 bytes.
+
+**OPC prerequisite:** automatic `[Content_Types].xml` editing is not implemented.
+Before embedding in Office/OpenXPS packages, the caller must declare
+`application/c2pa` for `/META-INF/content_credential.c2pa`, or the `c2pa`
+extension, before computing the collection hash. The handler preserves that
+entry unchanged. Apply native EPUB/Office signatures before embedding C2PA.
 
 ### Placeholders and patching
 
@@ -307,23 +367,47 @@ untrusted parties can write.
 
 ## Async and custom I/O
 
+Caller-driven `Task::resume()` loops must handle `Progress::Yield` as well as
+`Read` and `Done`. `Yield` requests no bytes: schedule another resume, yielding
+to the executor when applicable. Blocking and built-in Tokio drivers handle
+this automatically. ZIP uses it between batches of 64 metadata entries and
+64 KiB of manifest CRC work, including when reads are already cached.
+This is cooperative scheduling, not a hard wall-clock deadline: allocations
+and final structure/plan assembly still run synchronously.
+
 ### Tokio
 
 Enable `tokio` with your format features to use `asset_io::tokio` with
 `AsyncRead + AsyncSeek` sources and `AsyncWrite` destinations:
 
 ```rust,ignore
-use asset_io::{tokio as asset, HandlerRegistry, ItemKind, NullSink, Updates};
+use asset_io::{tokio::Asset, NullSink, Updates};
 
-let registry = HandlerRegistry::builtin();
-let mut src = tokio::fs::File::open("image.jpg").await?;
-let structure = asset::parse(&registry, &mut src, None).await?;
-if let Some(item) = structure.item(ItemKind::Xmp)? {
-    let xmp = asset::read_content(&structure, &mut src, item).await?;
-}
+let mut asset = Asset::open(tokio::fs::File::open("image.jpg").await?, None).await?;
+let store = asset.c2pa_store().await?;
 let mut out = tokio::fs::File::create("out.jpg").await?;
-asset::write(&structure, &mut src, &mut out, &Updates::new().remove_c2pa(), &mut NullSink).await?;
+asset.write(&mut out, &Updates::new().remove_c2pa(), &mut NullSink).await?;
 ```
+
+`tokio::Asset` wraps the same representation as the core `Asset` and accepts owned
+or borrowed sources. Async methods take `&mut self`, ensuring exclusive source
+access without holding a lock or runtime borrow guard across an await. Their
+futures are `Send` when their inputs are `Send`. Use `open_with` to pass a caller's
+registry. `From<asset_io::Asset<S>>` and `into_asset` convert between wrappers
+without reparsing.
+
+For an item borrowed from the asset, split structure and source access:
+
+```rust,ignore
+let (structure, source) = asset.split_mut();
+if let Some(item) = structure.c2pa_item()? {
+    let bytes = asset_io::tokio::read_content(structure, source, item).await?;
+}
+```
+
+Alternatively, clone an item before calling `asset.read_item(&item).await` or
+`asset.read_content(&item).await`. The existing free adapter functions continue
+to accept a separate structure and source.
 
 `write_plan` and `execute` separate planning from execution; `c2pa_item` and
 `c2pa_store` find the store; `run` drives custom tasks. Writes start at the
@@ -346,6 +430,31 @@ become one request. Tasks are `Send`.
 - `Structure::write_plan_task(&updates)` creates a planning task.
 - `Task::new(total, move |io| handler.parse_async(io))` runs a known handler.
 
+The source-independent asset API provides the same operations without exposing
+I/O traits:
+
+- `Asset::open_task(total, format)` uses built-in handlers and returns `Asset<()>`.
+- `Asset::open_with_task(&registry, total, format)` uses a caller's registry.
+- `asset.read_item_task(item)`, `read_content_task(item)` and `c2pa_store_task()`
+  request bytes without accessing the held source.
+- `asset.write_plan_task(&updates)` returns a plan for caller-driven execution.
+
+`Asset::from_structure(structure)` constructs a source-free asset without parsing.
+After driving a parse task, `asset.with_source(handle)` can attach a source
+identifier owned by another language, or a Rust stream. Tasks borrow only the
+structure and their arguments; even a non-`Send` source identifier does not stop
+the tasks from being `Send`. `split_mut()` provides separate structure/source
+borrows for custom Rust drivers.
+
+An application in another language can implement its own request loop or expose
+it through opaque operation handles: it may service reads synchronously or await
+its own I/O, without a Rust executor. `asset_io::operation::Operation` is that
+handle: a whole parse, read, plan, write or C2PA patch that borrows nothing and
+never calls back. Each `step` returns `Event::Read`, `Write`, `Yield` or `Done`.
+The [C bindings](../asset-io-c/README.md#caller-driven-operations)
+(`asset_io_op_*`) and the [Wasm/JavaScript proof](../asset-io-wasm/README.md)
+are thin wrappers over it.
+
 Writes run the same way: `WritePlan::start` (`asset_io::plan`) returns an
 `Execution` (`asset_io::execute`) whose `step` yields `Action::Read`,
 `Action::Write` or `Action::Done`. It handles sink calls, validation and read
@@ -354,6 +463,34 @@ coalescing, so every driver behaves like the blocking `execute`.
 The `*_async` methods (`parse_async`, `c2pa_store_async`, `read_item_async`,
 `read_content_async`) compose parsing,
 store lookup and your own work into a single task.
+
+### Operations that borrow nothing
+
+Tasks, plans and executions normally borrow their structure and updates, which
+keeps them zero-copy. To keep one across calls, in another language or a
+scheduler that needs `'static` work, use the owned forms:
+
+- `Arc<Structure>::write_plan_task_owned(Arc<Updates>)` shares the structure and
+  updates and returns a `WritePlan<'static>`. Its metadata is copied out of the
+  updates; media never is. `WritePlan::into_owned` does the same for any plan.
+- `WritePlan::into_execution` returns an `OwnedExecution`. After each `step`,
+  its `read_buffer` and `write_data` give the action's bytes until the next
+  step, so no borrow is held between steps.
+- `ReadRequest::into_owned` detaches a task's read so it can be filled later.
+  Drop it before resuming the task.
+
+### Patching without a source
+
+`asset_io::patch::Patch` describes an in-place patch as writes at absolute
+offsets. `Structure::patch_async`, `patch_exact_async` and
+`c2pa_store_patch_async` compute one through an `Io`, reading only what the
+container needs. For example, PNG reads the patched chunk to recompute its CRC,
+and BMFF and PDF read earlier stores. JPEG and SVG read nothing.
+`asset.c2pa_store_patch_task(&store)` is the task form. Write the result's
+`chunks()` yourself or `apply` it to a stream. Zero-fill is described by length
+and served from a static buffer, so a patch never allocates the size of its
+placeholder. The blocking `patch`, `patch_exact` and `patch_c2pa_store` are
+these, applied to a stream.
 
 ## Safety
 

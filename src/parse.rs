@@ -167,6 +167,7 @@ mod tests {
                     req.buffer().extend_from_slice(&bytes[start..end]);
                 }
                 Ok(Progress::Done(value)) => return (Ok(value), requests),
+                Ok(Progress::Yield) => {}
                 Err(error) => return (Err(error), requests),
             }
         }

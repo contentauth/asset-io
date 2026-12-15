@@ -168,6 +168,8 @@ const DEFAULT_XMP: &[u8] = b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\
 <x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><!-- conformance --></x:xmpmeta>\
 <?xpacket end=\"w\"?>";
 
+type PatchExclusions = fn(&Structure) -> Result<Vec<crate::ByteRange>>;
+
 /// A set of checks for one handler. Build it with [`new`](Self::new), say what the
 /// format can hold, and run it on samples with [`check`](Self::check).
 #[derive(Clone)]
@@ -177,6 +179,7 @@ pub struct Conformance {
     c2pa: Option<Vec<u8>>,
     extra: Vec<(String, Arc<Updates>)>,
     mutations: bool,
+    patch_exclusions: Option<PatchExclusions>,
 }
 
 impl Conformance {
@@ -190,6 +193,7 @@ impl Conformance {
             c2pa: None,
             extra: Vec::new(),
             mutations: true,
+            patch_exclusions: None,
         }
     }
 
@@ -217,6 +221,18 @@ impl Conformance {
     /// Whether to run the sample's truncations and byte flips (on by default).
     pub fn mutations(mut self, on: bool) -> Self {
         self.mutations = on;
+        self
+    }
+
+    /// Ranges allowed to change when filling a placeholder, for formats whose
+    /// binding is neither a data hash nor a box hash (for example ZIP collection
+    /// hashes, which also exclude the manifest's central-directory CRC).
+    /// Without this override, checks use data-hash exclusions or store segments.
+    pub fn patch_exclusions(
+        mut self,
+        ranges: fn(&Structure) -> Result<Vec<crate::ByteRange>>,
+    ) -> Self {
+        self.patch_exclusions = Some(ranges);
         self
     }
 
@@ -357,7 +373,11 @@ impl Conformance {
         if patched.len() != done.bytes.len() {
             return Err("filling the placeholder changed the length".into());
         }
-        let may_change = match done.structure.c2pa_data_hash_exclusions(item) {
+        let exclusions = match self.patch_exclusions {
+            Some(ranges) => Ok(ranges(&done.structure).map_err(|e| e.to_string())?),
+            None => done.structure.c2pa_data_hash_exclusions(item),
+        };
+        let may_change = match exclusions {
             Ok(ranges) => ranges,
             Err(_) => item
                 .extents()
@@ -839,6 +859,7 @@ fn parse_by_hand(
                 req.buffer().extend_from_slice(&sample[from..to]);
             }
             Progress::Done(s) => break s,
+            Progress::Yield => {}
         }
     };
     if describe(&got) != describe(want) {

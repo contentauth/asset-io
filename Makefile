@@ -18,8 +18,8 @@ CARGO_TEST := $(shell cargo nextest --version > /dev/null 2>&1 && echo "cargo ne
 
 # Formatting follows c2pa-rs: rustfmt.toml uses unstable options, so it needs
 # nightly rustfmt (rustup toolchain add nightly).
-# The root workspace includes asset-io-c; fuzz is a separate cargo-fuzz workspace.
-FMT_MANIFESTS := Cargo.toml fuzz/Cargo.toml
+# The root workspace includes asset-io-c; asset-io-wasm and fuzz are separate workspaces.
+FMT_MANIFESTS := Cargo.toml asset-io-wasm/Cargo.toml fuzz/Cargo.toml
 
 # Run the full CI preflight locally (mirrors .github/workflows/ci.yml).
 # Run this before pushing a PR.
@@ -54,7 +54,7 @@ test: check-format
 # Test each built-in container feature in isolation, in addition to the usual
 # default and all-features coverage in `make test`.
 test-each-format:
-	@set -e; for handler in jpeg png bmff riff svg pdf tiff c2pa gif id3; do \
+	@set -e; for handler in jpeg png bmff riff svg pdf tiff c2pa gif id3 zip; do \
 		$(CARGO_TEST) --no-default-features --features $$handler; \
 		cargo test --doc --no-default-features --features $$handler; \
 	done

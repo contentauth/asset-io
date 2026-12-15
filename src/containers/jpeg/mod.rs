@@ -2140,10 +2140,40 @@ mod tests {
                 .map(drop),
         );
         refused(s.plan(&mut src, &updates).map(drop));
+        refused(s.write_plan(&mut src, &updates).map(drop));
+        refused(s.write_plan_task(&updates).run(&mut src).map(drop));
         let item = s.c2pa_item().unwrap().unwrap();
         refused(s.c2pa_data_hash_exclusions(item).map(drop));
+        refused(s.patch(&mut src, item, &store));
         refused(s.patch_exact(&mut src, item, &store));
         refused(s.prepare_c2pa_patch(&mut src, &store).map(drop));
+        let structure = &s;
+        let data = store.as_slice();
+        crate::task::block_on(s.total_size(), &mut src, |mut io| async move {
+            refused(structure.patch_async(&mut io, item, data).await.map(drop));
+            refused(
+                structure
+                    .patch_exact_async(&mut io, item, data)
+                    .await
+                    .map(drop),
+            );
+            refused(
+                structure
+                    .c2pa_store_patch_async(&mut io, data)
+                    .await
+                    .map(drop),
+            );
+            Ok(())
+        })
+        .unwrap();
+        let structure = Arc::new(s);
+        let updates = Arc::new(updates);
+        refused(
+            structure
+                .write_plan_task_owned(updates)
+                .run(&mut src)
+                .map(drop),
+        );
     }
 
     #[test]

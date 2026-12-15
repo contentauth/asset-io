@@ -1,0 +1,154 @@
+<!doctype html>
+<!--
+  Copyright 2026 Adobe. All rights reserved.
+  This file is licensed to you under the Apache License,
+  Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+  or the MIT license (http://opensource.org/licenses/MIT),
+  at your option.
+
+  Drop a file to parse it with asset-io in Wasm. Every read is an async
+  Blob.slice().arrayBuffer() made by JavaScript; Rust only computes.
+
+  Build the web bindings (all-formats adds HEIF/AVIF, WebP, GIF, TIFF, SVG
+  and more to the default JPEG, PNG and ZIP), then serve this directory, since
+  Wasm needs http://:
+    wasm-pack build asset-io-wasm --target web --out-dir pkg-web --dev --no-opt -- \
+      --features all-formats --target-dir "$PWD/asset-io-wasm/target"
+    python3 -m http.server -d asset-io-wasm 8000
+  and open http://localhost:8000/demo.html
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>asset-io Wasm demo</title>
+<style>
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 2rem; max-width: 64rem; }
+  #drop { border: 2px dashed #888; border-radius: 8px; padding: 2.5rem; text-align: center; color: #555; }
+  #drop.over { border-color: #06c; background: #eef5ff; }
+  #status { margin: 1rem 0; }
+  .error { color: #b00; }
+  table { border-collapse: collapse; margin: .5rem 0 1rem; }
+  th, td { border: 1px solid #ccc; padding: .2rem .5rem; text-align: left; font-family: ui-monospace, monospace; font-size: 12px; }
+  th { background: #f4f4f4; }
+  pre { background: #f6f6f6; padding: 1rem; overflow: auto; max-height: 30rem; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>asset-io Wasm demo</h1>
+<div id="drop">
+  Drop an image here, or <input type="file" id="pick">
+</div>
+<div id="status">Loading Wasm…</div>
+<div id="result"></div>
+
+<script type="module">
+import init, * as wasm from "./pkg-web/asset_io_wasm.js";
+import { parseAsync, readC2paAsync, summarize } from "./js/driver.mjs";
+
+const status = document.getElementById("status");
+const result = document.getElementById("result");
+const drop = document.getElementById("drop");
+
+function show(message, error = false) {
+  status.textContent = message;
+  status.className = error ? "error" : "";
+}
+
+function el(tag, text) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+
+function table(headers, rows) {
+  const t = el("table");
+  const head = t.insertRow();
+  for (const h of headers) head.appendChild(el("th", h));
+  for (const row of rows) {
+    const r = t.insertRow();
+    for (const cell of row) r.insertCell().textContent = cell ?? "";
+  }
+  return t;
+}
+
+async function inspect(file) {
+  result.replaceChildren();
+  show(`Parsing ${file.name}…`);
+  let reads = 0;
+  let bytesRead = 0;
+  // The host's own async I/O: Rust asks, JavaScript awaits, Rust resumes.
+  const readAt = async (offset, maxLen) => {
+    reads++;
+    const start = Number(offset);
+    const bytes = new Uint8Array(await file.slice(start, start + maxLen).arrayBuffer());
+    bytesRead += bytes.length;
+    return bytes;
+  };
+  // Content detection comes first; the extension only helps formats without
+  // a signature, such as SVG.
+  const ext = file.name.includes(".") ? file.name.split(".").pop().toLowerCase() : undefined;
+  const started = performance.now();
+  try {
+    const structure = await parseAsync(wasm, BigInt(file.size), readAt, { format: ext });
+    let store;
+    try {
+      store = await readC2paAsync(wasm, structure, readAt);
+    } catch (e) {
+      store = e;
+    }
+    const summary = summarize(structure);
+    const ms = (performance.now() - started).toFixed(1);
+    show(`${file.name}: ${summary.media_type}, ${Number(summary.size).toLocaleString()} bytes. ` +
+      `${reads} async reads (${bytesRead.toLocaleString()} bytes) in ${ms} ms.`);
+    render(summary, store);
+  } catch (e) {
+    show(`${file.name}: ${e.message ?? e}`, true);
+  }
+}
+
+function render(s, store) {
+  const c2pa = store instanceof Error ? `error: ${store.message}`
+    : store ? `${store.length.toLocaleString()} bytes` : "none";
+  result.append(
+    el("h2", "Summary"),
+    table(["container", "media type", "size", "trailing", "C2PA store"], [[
+      s.container, s.media_type, s.size,
+      s.trailing ? `${s.trailing.offset} +${s.trailing.length}` : "none", c2pa,
+    ]]),
+    el("h2", `Items (${s.items.length})`),
+    table(["#", "kind", "encoding", "size", "extents"], s.items.map((item, i) => [
+      i, item.kind, item.encoding, item.size,
+      item.extents.map((x) => `seg ${x.segment} @${x.range.offset}+${x.range.length}`).join(", "),
+    ])),
+    el("h2", `Segments (${s.segments.length})`),
+    table(["#", "kind", "offset", "length", "regions"], s.segments.map((seg, i) => [
+      i, seg.kind, seg.range.offset, seg.range.length,
+      seg.regions.map((r) => `${r.role} ${r.range.length}`).join(", "),
+    ])),
+    el("h2", "JSON"),
+    el("pre", JSON.stringify(s, null, 2)),
+  );
+}
+
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+drop.addEventListener("drop", (e) => {
+  e.preventDefault();
+  drop.classList.remove("over");
+  const file = e.dataTransfer.files[0];
+  if (file) inspect(file);
+});
+document.getElementById("pick").addEventListener("change", (e) => {
+  const file = e.target.files[0];
+  if (file) inspect(file);
+});
+
+try {
+  await init();
+  show("Ready. Drop a file.");
+} catch (e) {
+  show(`Could not load the Wasm module: ${e.message}. Build pkg-web and serve over http.`, true);
+}
+</script>
+</body>
+</html>
