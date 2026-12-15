@@ -31,7 +31,8 @@ use super::{
         delimiter, invalid, required, Dictionary, Reference, Value, MAX_DEPTH, MAX_NODES,
         MAX_SYNTAX_BYTES,
     },
-    Parser, Xrefs, MAX_CLASSIC_ENTRIES, MAX_ENTRIES, MAX_OBJECTS, MAX_REVISIONS,
+    Entry, Parser, Xrefs, MAX_CLASSIC_ENTRIES, MAX_ENTRIES, MAX_OBJECTS, MAX_REVISIONS,
+    MAX_STRUCTURAL_STREAM,
 };
 use crate::{
     container_api::{BoxFuture, MetadataUpdate, MAX_SEGMENT_SIZE},
@@ -506,17 +507,156 @@ impl Appender {
     }
 }
 
+/// How a revision's cross-reference data ends the document.
+pub(super) enum Tail {
+    /// Appended after the source, which it follows with `/Prev`.
+    Incremental,
+    /// The whole document in one section: the source's objects that are kept,
+    /// already copied to the output (`entries` says where), then the new ones from
+    /// `start`.
+    Consolidated {
+        start: u64,
+        entries: BTreeMap<u32, Entry>,
+    },
+}
+
+/// One classic cross-reference entry, as a subsection of its own.
+fn classic_entry(bytes: &mut Vec<u8>, id: u32, offset: u64, generation: u16) -> Result<()> {
+    if offset >= 10_000_000_000 {
+        return Err(unsupported(
+            "PDF output exceeds classic cross-reference offset range",
+        ));
+    }
+    writeln!(bytes, "{id} 1\n{offset:010} {generation:05} n ")?;
+    Ok(())
+}
+
+impl Appender {
+    /// A classic table's trailer and the end of the document.
+    fn trailer(&mut self, mut bytes: Vec<u8>, trailer: Dictionary, xref: u64) -> Result<Vec<u8>> {
+        bytes.extend_from_slice(b"trailer\n");
+        let trailer = Value::Dictionary(trailer);
+        self.syntax_nodes += nodes(&trailer);
+        serialize(&trailer, &mut bytes)?;
+        write!(bytes, "\nstartxref\n{xref}\n%%EOF\n")?;
+        Ok(bytes)
+    }
+
+    /// A cross-reference stream for every object, carrying the trailer's entries,
+    /// and the end of the document. It lists itself, and is never encrypted.
+    fn xref_stream(
+        &mut self,
+        mut entries: BTreeMap<u32, Entry>,
+        mut dict: Dictionary,
+        xref: u64,
+    ) -> Result<Vec<u8>> {
+        let id = self.allocate()?;
+        entries.insert(
+            id.0,
+            Entry::Normal {
+                offset: xref,
+                generation: 0,
+            },
+        );
+        entries.insert(0, Entry::Free);
+        let size = self.next_id;
+        let (mut wide, mut index) = (0u64, 0u32);
+        for entry in entries.values() {
+            match *entry {
+                Entry::Normal { offset, generation } => {
+                    wide = wide.max(offset);
+                    index = index.max(u32::from(generation));
+                }
+                Entry::Compressed {
+                    container,
+                    index: i,
+                } => {
+                    wide = wide.max(u64::from(container));
+                    index = index.max(i);
+                }
+                Entry::Free => {}
+            }
+        }
+        let w2 = (1..=8)
+            .find(|&w| w == 8 || wide >> (8 * w) == 0)
+            .unwrap_or(8);
+        let w3 = if index > 0xffff { 4 } else { 2 };
+        // One row per entry, in runs of consecutive numbers (`/Index`), so the
+        // stream is as long as the entries, whatever `/Size` says.
+        let row = 1 + w2 + w3;
+        if entries.len().saturating_mul(row) > MAX_STRUCTURAL_STREAM {
+            return Err(unsupported(
+                "consolidated PDF cross-reference stream exceeds the size limit",
+            ));
+        }
+        let mut rows = Vec::with_capacity(entries.len() * row);
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for (&number, entry) in &entries {
+            match runs.last_mut() {
+                Some((first, count)) if *first + *count == number => *count += 1,
+                _ => runs.push((number, 1)),
+            }
+            let (kind, field2, field3) = match *entry {
+                Entry::Normal { offset, generation } => (1u8, offset, u32::from(generation)),
+                Entry::Compressed { container, index } => (2, u64::from(container), index),
+                Entry::Free => (0, 0, if number == 0 { 0xffff } else { 0 }),
+            };
+            rows.push(kind);
+            rows.extend_from_slice(&field2.to_be_bytes()[8 - w2..]);
+            rows.extend_from_slice(&field3.to_be_bytes()[4 - w3..]);
+        }
+        let index_array = runs
+            .iter()
+            .flat_map(|&(first, count)| {
+                [
+                    Value::Integer(u64::from(first)),
+                    Value::Integer(u64::from(count)),
+                ]
+            })
+            .collect();
+        for (key, value) in [
+            (b"Type".as_slice(), Value::Name(b"XRef".to_vec())),
+            (b"Size", Value::Integer(u64::from(size))),
+            (
+                b"W",
+                Value::Array(vec![
+                    Value::Integer(1),
+                    Value::Integer(w2 as u64),
+                    Value::Integer(w3 as u64),
+                ]),
+            ),
+            (b"Index", Value::Array(index_array)),
+            (b"Length", Value::Integer(rows.len() as u64)),
+        ] {
+            dict.insert(key.to_vec(), value);
+        }
+        let dict = Value::Dictionary(dict);
+        self.syntax_nodes += nodes(&dict) + entries.len();
+        let mut bytes = format!("{} 0 obj\n", id.0).into_bytes();
+        serialize(&dict, &mut bytes)?;
+        bytes.extend_from_slice(b"\nstream\n");
+        bytes.extend_from_slice(&rows);
+        write!(bytes, "\nendstream\nendobj\nstartxref\n{xref}\n%%EOF\n")?;
+        Ok(bytes)
+    }
+}
+
 /// Plan the revision that applies `updates` and `c2pa` to a document `source_size`
-/// bytes long.
+/// bytes long, ending as `tail` says.
 pub(super) fn revision(
     context: &Context,
     source_size: u64,
     updates: &Updates,
     c2pa: &C2pa<'_>,
+    tail: &Tail,
 ) -> Result<Revision> {
+    let start = match tail {
+        Tail::Incremental => source_size,
+        Tail::Consolidated { start, .. } => *start,
+    };
     let mut result = Appender {
         pieces: Vec::new(),
-        position: source_size,
+        position: start,
         objects: BTreeMap::new(),
         next_id: context.next_id,
         syntax_bytes: 0,
@@ -528,10 +668,25 @@ pub(super) fn revision(
         return Err(invalid("revision limit exceeded"));
     }
     // Classic xref offsets are ten decimal digits.
-    if source_size >= 10_000_000_000 {
+    if matches!(tail, Tail::Incremental) && source_size >= 10_000_000_000 {
         return Err(unsupported(
             "PDF output exceeds classic cross-reference offset range",
         ));
+    }
+    // Objects in object streams need a cross-reference stream, from PDF 1.5.
+    // A table longer than a classic one may be needs a stream too, with room for
+    // the objects the revision adds.
+    let needs_stream = matches!(tail, Tail::Consolidated { entries, .. }
+        if entries.len() + 64 > MAX_CLASSIC_ENTRIES
+            || entries.values().any(|e| matches!(e, Entry::Compressed { .. })));
+    if needs_stream
+        && !context.catalog.get(b"Version".as_slice()).is_some_and(
+            |value| matches!(value, Value::Name(version) if version.as_slice() >= b"1.5".as_slice()),
+        )
+    {
+        context
+            .catalog
+            .insert(b"Version".to_vec(), Value::Name(b"1.5".to_vec()));
     }
     result.syntax(b"\n".to_vec())?;
     match updates.xmp() {
@@ -620,24 +775,46 @@ pub(super) fn revision(
     }
     result.object(context.root, &Value::Dictionary(context.catalog.clone()))?;
     let xref = result.position;
-    let mut bytes = b"xref\n".to_vec();
-    for (&(id, generation), &offset) in &result.objects {
-        if offset >= 10_000_000_000 {
-            return Err(unsupported(
-                "PDF output exceeds classic cross-reference offset range",
-            ));
-        }
-        writeln!(bytes, "{id} 1\n{offset:010} {generation:05} n ")?;
-    }
     let mut trailer = context.trailer.clone();
     trailer.insert(b"Root".to_vec(), Value::Reference(context.root));
-    trailer.insert(b"Size".to_vec(), Value::Integer(u64::from(result.next_id)));
-    trailer.insert(b"Prev".to_vec(), Value::Integer(context.previous));
-    bytes.extend_from_slice(b"trailer\n");
-    let trailer = Value::Dictionary(trailer);
-    result.syntax_nodes += nodes(&trailer);
-    serialize(&trailer, &mut bytes)?;
-    write!(bytes, "\nstartxref\n{xref}\n%%EOF\n")?;
+    let bytes = match tail {
+        Tail::Incremental => {
+            let mut bytes = b"xref\n".to_vec();
+            for (&(id, generation), &offset) in &result.objects {
+                classic_entry(&mut bytes, id, offset, generation)?;
+            }
+            trailer.insert(b"Size".to_vec(), Value::Integer(u64::from(result.next_id)));
+            trailer.insert(b"Prev".to_vec(), Value::Integer(context.previous));
+            result.trailer(bytes, trailer, xref)?
+        }
+        Tail::Consolidated { entries, .. } => {
+            let mut entries = entries.clone();
+            for (&(id, generation), &offset) in &result.objects {
+                entries.insert(id, Entry::Normal { offset, generation });
+            }
+            // A reparse reads one section holding every entry.
+            context.budget.entries = MAX_ENTRIES
+                .checked_sub(entries.len() + 2)
+                .ok_or_else(|| invalid("consolidated cross-reference entry limit exceeded"))?;
+            context.budget.classic = if needs_stream {
+                MAX_CLASSIC_ENTRIES
+            } else {
+                MAX_CLASSIC_ENTRIES - (entries.len() + 1).min(MAX_CLASSIC_ENTRIES)
+            };
+            if needs_stream {
+                result.xref_stream(entries, trailer, xref)?
+            } else {
+                let mut bytes = b"xref\n0 1\n0000000000 65535 f \n".to_vec();
+                for (&id, entry) in &entries {
+                    if let Entry::Normal { offset, generation } = *entry {
+                        classic_entry(&mut bytes, id, offset, generation)?;
+                    }
+                }
+                trailer.insert(b"Size".to_vec(), Value::Integer(u64::from(result.next_id)));
+                result.trailer(bytes, trailer, xref)?
+            }
+        }
+    };
     result.syntax(bytes)?;
     // Reserve conservatively for a reparse: numeric lookahead may consume a
     // syntax token up to three times, and old revisions still consume budgets.
@@ -666,11 +843,21 @@ pub(super) fn revision(
         })?;
     context.next_id = result.next_id;
     context.previous = xref;
-    context.revisions += 1;
+    context.revisions = match tail {
+        Tail::Incremental => context.revisions + 1,
+        Tail::Consolidated { .. } => 1,
+    };
     Ok(Revision {
         pieces: result.pieces,
         context,
     })
+}
+
+impl Context {
+    /// The document's catalog.
+    pub(super) fn root(&self) -> Reference {
+        self.root
+    }
 }
 
 impl State {

@@ -188,6 +188,42 @@ before any destination bytes are changed. Ordinary I/O or processor errors can
 leave a caller-provided stream partially written. A sink that stops the write
 with an error does the same.
 
+### Consolidating: Removing Earlier Stores
+
+An appended revision cannot take anything out of the file, and C2PA reads the
+stores of every revision as one store, so a store left in an earlier revision is
+still part of it. An update that must remove earlier manifests (a redaction,
+which zeroes or removes redacted content and may remove ingredient manifests)
+asks for a consolidated write instead, with `containers::pdf::PdfUpdates`:
+
+```rust,ignore
+use asset_io::{containers::pdf::PdfUpdates, Updates};
+
+let updates = Updates::new().set_c2pa(redacted_store).consolidate();
+```
+
+The output is a single revision. The objects of the document are copied as
+they are, keeping their numbers (and so their encryption), except the C2PA
+stores and file specifications of every revision, the catalog, which is
+rewritten, the XMP stream when XMP is set or removed, and the old
+cross-reference streams. Then come the new objects and one cross-reference
+section: a classic table, or a cross-reference stream when objects are kept in
+object streams or there are more than a classic table holds. The stream lists
+only the objects that exist, whatever the trailer's `/Size` says. `set_c2pa` writes its store whole; `remove_c2pa` leaves no store.
+A consolidated write requires setting or removing the C2PA store. To find every
+store, it reads the catalog of every revision, including those before a store
+was removed, and it fails if one cannot be read rather than leave a store it
+did not find. The cross-reference data it needs is read at the time of the
+write, so a parse does not keep it, and the structure a write returns can be
+consolidated without parsing the output.
+
+Nothing else is removed: objects that nothing references any more stay, and an
+older copy of an object inside a kept object stream stays there, unreachable.
+Earlier revisions are gone, so a PDF signature or linearization no longer
+applies to the output; the signature and form checks below still refuse
+signed documents. An object's bytes are found from the cross-reference entries:
+each runs to where the next object or cross-reference section starts.
+
 ### Forms, Signatures, and Certification
 
 Metadata edits and in-place patches reject non-null catalog `/Perms`

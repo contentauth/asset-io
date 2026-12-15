@@ -88,6 +88,82 @@ pub fn handler() -> Arc<dyn ContainerHandler> {
 /// The PDF container's [`ContainerHandler::id`].
 pub const ID: &str = "pdf";
 
+/// PDF-specific options for [`Updates`].
+pub trait PdfUpdates: Sized {
+    /// Write the document as a single revision, without the C2PA stores of any
+    /// earlier revision, instead of appending one. For an update that must take
+    /// earlier manifests out of the file, such as a redaction: `set_c2pa` then
+    /// writes its store whole, and `remove_c2pa` leaves no store at all.
+    ///
+    /// Every object the document has is copied as it is, except the earlier C2PA
+    /// stores and their file specifications (and the XMP stream, when XMP is set
+    /// or removed). Earlier revisions are gone, so any PDF signature, and
+    /// linearization, no longer apply to the output. Requires setting or removing
+    /// the C2PA store.
+    fn consolidate(self) -> Self;
+
+    /// Whether [`consolidate`](Self::consolidate) was asked for.
+    fn consolidates(&self) -> bool;
+}
+
+/// Marks [`Updates`] that consolidate a PDF.
+#[derive(Debug, Clone, Copy)]
+struct Consolidate;
+
+impl PdfUpdates for Updates {
+    fn consolidate(self) -> Self {
+        self.set_extension(Consolidate)
+    }
+
+    fn consolidates(&self) -> bool {
+        self.extension::<Consolidate>().is_some()
+    }
+}
+
+/// What a consolidating write needs of a parsed document's cross-reference data.
+struct Index {
+    /// The cross-reference sections, newest first.
+    xrefs: Vec<Xrefs>,
+    /// Where each section starts.
+    sections: Vec<u64>,
+    /// The C2PA stores and file specifications of every revision.
+    stores: Vec<(u32, Entry)>,
+    /// The catalog's XMP stream.
+    metadata: Option<(u32, Entry)>,
+}
+
+impl Index {
+    /// Read the document's cross-reference data, and find the C2PA stores of
+    /// every revision. Unlike a parse, which stops going back at a revision
+    /// without a store, this reads every revision, and fails if one cannot be
+    /// read: a store it missed would stay in the output.
+    async fn read(io: &mut Io) -> Result<Self> {
+        let size = io.len();
+        let offset = startxref(io, size).await?;
+        let mut parser = Parser::new(io, size);
+        let root = parser.xrefs(offset).await?;
+        parser.open_security().await?;
+        parser.metadata(root).await?;
+        for revision in 1..parser.xrefs.len() {
+            let Some(root) = parser.roots[revision] else {
+                continue;
+            };
+            parser.skip = revision;
+            parser.object_stream = None;
+            let result = parser.revision_stores(root).await;
+            parser.skip = 0;
+            parser.object_stream = None;
+            result?;
+        }
+        Ok(Self {
+            xrefs: parser.xrefs,
+            sections: parser.sections,
+            stores: parser.store_objects,
+            metadata: parser.metadata_object,
+        })
+    }
+}
+
 /// What a structure keeps for this handler.
 #[derive(Clone, Debug)]
 struct PdfState {
@@ -156,7 +232,12 @@ impl ContainerHandler for PdfHandler {
         Box::pin(async move {
             let mut io = io;
             let c2pa = c2pa_write(src_structure, &mut io, updates).await?;
-            plan(src_structure, io.len(), updates, c2pa)
+            let index = if updates.consolidates() {
+                Some(Index::read(&mut io).await?)
+            } else {
+                None
+            };
+            plan(src_structure, io.len(), updates, c2pa, index.as_ref())
         })
     }
 
@@ -235,7 +316,7 @@ struct Object {
     stream: Option<u64>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Entry {
     Free,
     Normal { offset: u64, generation: u16 },
@@ -260,6 +341,35 @@ enum Xrefs {
 }
 
 impl Xrefs {
+    /// Every entry the section lists, as [`entry`](Self::entry) resolves it.
+    fn entries(&self) -> Result<Vec<(u32, Entry)>> {
+        match self {
+            Self::Classic(entries) => Ok(entries.iter().map(|(&id, &e)| (id, e)).collect()),
+            Self::Stream { ranges, .. } => {
+                let mut out = Vec::new();
+                for &(start, count) in ranges {
+                    for id in start..start.saturating_add(count) {
+                        if let Some(entry) = self.entry(id)? {
+                            out.push((id, entry));
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            Self::Hybrid { table, stream } => {
+                let mut ids: BTreeSet<u32> = table.keys().copied().collect();
+                ids.extend(stream.entries()?.into_iter().map(|(id, _)| id));
+                let mut out = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(entry) = self.entry(id)? {
+                        out.push((id, entry));
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+
     fn entry(&self, id: u32) -> Result<Option<Entry>> {
         match self {
             Self::Classic(entries) => Ok(entries.get(&id).copied()),
@@ -357,6 +467,14 @@ struct Parser<'io> {
     security: Option<Security>,
     /// The encryption dictionary, whose strings are not encrypted.
     encrypt: Option<Reference>,
+    /// Where each cross-reference section starts, including the streams that
+    /// hybrid sections name.
+    sections: Vec<u64>,
+    /// The C2PA store streams and file specifications of every revision, with
+    /// the entries they had, which a consolidating write leaves out.
+    store_objects: Vec<(u32, Entry)>,
+    /// The catalog's XMP stream, with its entry.
+    metadata_object: Option<(u32, Entry)>,
 }
 
 impl<'io> Parser<'io> {
@@ -377,6 +495,9 @@ impl<'io> Parser<'io> {
             next_id: 0,
             security: None,
             encrypt: None,
+            sections: Vec::new(),
+            store_objects: Vec::new(),
+            metadata_object: None,
         }
     }
 
@@ -420,6 +541,7 @@ impl<'io> Parser<'io> {
             if !visited.insert(offset) {
                 return Err(invalid("cyclic Prev chain"));
             }
+            self.sections.push(offset);
             let file_size = self.size;
             let (entries_so_far, classic_so_far) = (entry_count, classic_count);
             let classic = self
@@ -509,6 +631,7 @@ impl<'io> Parser<'io> {
                 if !visited.insert(at) {
                     return Err(invalid("cyclic cross-reference chain"));
                 }
+                self.sections.push(at);
                 let (mut dict, stream, stream_highest) =
                     self.xref_stream(at, &mut entry_count, &mut storage).await?;
                 size = size.max(required(&mut dict, b"Size")?.integer()?);
@@ -1026,6 +1149,9 @@ impl<'io> Parser<'io> {
         let mut ranges = Vec::new();
         let mut active = Some(BTreeSet::new());
         if let Some(value) = catalog.get(b"Metadata".as_slice()).cloned() {
+            if let Value::Reference(reference) = value {
+                self.metadata_object = self.entry(reference.0).ok().map(|e| (reference.0, e));
+            }
             if !matches!(value, Value::Null) {
                 let (range, decode, cipher) = self.stream(value, ItemKind::Xmp).await?;
                 ranges.push((range, ItemKind::Xmp, decode, cipher));
@@ -1087,6 +1213,7 @@ impl<'io> Parser<'io> {
                     if let Some(active) = active {
                         active.insert(*reference);
                     }
+                    self.record_store_object(*reference);
                 }
                 _ => *active = None,
             }
@@ -1105,9 +1232,22 @@ impl<'io> Parser<'io> {
                 (Some(value), None) | (None, Some(value)) => value,
                 (None, None) => return Err(invalid("missing C2PA embedded file")),
             };
+            if let Value::Reference(reference) = &stream {
+                self.record_store_object(*reference);
+            }
             stores.push(self.stream(stream, ItemKind::C2pa).await?);
         }
         Ok(stores)
+    }
+
+    /// Note that `reference` holds a C2PA store or its file specification, as the
+    /// revision being read has it.
+    fn record_store_object(&mut self, reference: Reference) {
+        if let Ok(entry) = self.entry(reference.0) {
+            if !self.store_objects.contains(&(reference.0, entry)) {
+                self.store_objects.push((reference.0, entry));
+            }
+        }
     }
 
     /// The C2PA stores of the revisions before the latest, other than the one at
@@ -1328,6 +1468,10 @@ async fn c2pa_write<'a>(
         MetadataUpdate::Remove => return Ok(write::C2pa::Remove),
         MetadataUpdate::Set(full) => full,
     };
+    // A consolidated document has no earlier stores: its store is the whole one.
+    if updates.consolidates() {
+        return Ok(write::C2pa::Set(Cow::Borrowed(full.as_slice())));
+    }
     let Some(existing) = src.c2pa_store_async(io).await? else {
         return Ok(write::C2pa::Set(Cow::Borrowed(full.as_slice())));
     };
@@ -1359,6 +1503,7 @@ fn plan<'a>(
     source_len: u64,
     updates: &'a Updates,
     c2pa: write::C2pa<'a>,
+    index: Option<&Index>,
 ) -> Result<WritePlan<'a>> {
     if source_len != src.total_size() {
         return Err(invalid("source size changed since parsing"));
@@ -1366,6 +1511,11 @@ fn plan<'a>(
     let state = PdfState::of(src)?;
     let segments = src.segments();
     let mut b = PlanBuilder::new(src);
+    if index.is_some() && matches!(c2pa, write::C2pa::Keep) {
+        return Err(Error::UnsupportedFeature(
+            "consolidating a PDF requires setting or removing its C2PA store",
+        ));
+    }
     let noop = matches!(updates.xmp(), MetadataUpdate::Keep) && matches!(c2pa, write::C2pa::Keep);
     if noop {
         for i in 0..segments.len() {
@@ -1381,7 +1531,16 @@ fn plan<'a>(
     let write::State::Ready(context) = &state.edit else {
         return Err(invalid("missing editable PDF context"));
     };
-    let revision = write::revision(context, src.total_size(), updates, &c2pa)?;
+    if let Some(index) = index {
+        return consolidated(src, b, state, context, index, updates, c2pa);
+    }
+    let revision = write::revision(
+        context,
+        src.total_size(),
+        updates,
+        &c2pa,
+        &write::Tail::Incremental,
+    )?;
 
     let keeps = |kind: ItemKind| {
         if kind == ItemKind::Xmp {
@@ -1418,11 +1577,38 @@ fn plan<'a>(
             _ => run.push(Text::Copy(seg.range())),
         }
     }
-    for piece in revision.pieces {
+    append_revision(
+        &mut b,
+        &mut run,
+        revision.pieces,
+        updates,
+        &c2pa,
+        &mut encrypted_streams,
+    )?;
+    b.carry_items(|item| !(supersedes && item.kind() == ItemKind::C2pa));
+    b.attach(PdfState {
+        edit: write::State::Ready(Arc::new(revision.context)),
+        encrypted: state.encrypted,
+        encrypted_streams: Arc::new(encrypted_streams),
+    });
+    b.finish()
+}
+
+/// Add a revision's pieces to the plan: its syntax as bytes between the metadata
+/// segments, and its new streams as metadata segments with their items.
+fn append_revision<'a>(
+    b: &mut PlanBuilder<'_, 'a>,
+    run: &mut Vec<Text<'a>>,
+    pieces: Vec<write::Piece>,
+    updates: &'a Updates,
+    c2pa: &write::C2pa<'a>,
+    encrypted_streams: &mut BTreeMap<u64, (Cipher, Option<Decode>)>,
+) -> Result<()> {
+    for piece in pieces {
         match piece {
             write::Piece::Syntax(bytes) => run.push(Text::Put(Cow::Owned(bytes))),
             write::Piece::Stream(kind, encrypted) => {
-                let plain: Cow<'a, [u8]> = match (kind, &c2pa) {
+                let plain: Cow<'a, [u8]> = match (kind, c2pa) {
                     (ItemKind::C2pa, write::C2pa::Set(data)) => data.clone(),
                     (ItemKind::Xmp, _) => match updates.xmp() {
                         MetadataUpdate::Set(data) => Cow::Borrowed(data.as_slice()),
@@ -1443,21 +1629,158 @@ fn plan<'a>(
                     }
                     None => (plain, item_info(kind)),
                 };
-                flush(&mut b, &mut run)?;
+                flush(b, run)?;
                 let id =
                     b.put_segment(SegmentKind::Metadata, Name::None, &[][..], data, &[][..])?;
                 b.item(info, &[id])?;
             }
         }
     }
-    flush(&mut b, &mut run)?;
-    b.carry_items(|item| !(supersedes && item.kind() == ItemKind::C2pa));
+    flush(b, run)
+}
+
+/// A write as one revision: the header, the document's objects copied as they are
+/// except those it leaves out (every revision's C2PA stores and file
+/// specifications, the catalog it rewrites, the XMP stream it replaces, and the
+/// old cross-reference streams), then the new objects and one cross-reference
+/// section for all of them.
+///
+/// An object's bytes run from where its entry says to the next place an object or
+/// cross-reference section starts, so no object is parsed again; bytes between
+/// objects that no entry accounts for go with the object before them.
+fn consolidated<'a>(
+    src: &Structure,
+    mut b: PlanBuilder<'_, 'a>,
+    state: &PdfState,
+    context: &write::Context,
+    index: &Index,
+    updates: &'a Updates,
+    c2pa: write::C2pa<'a>,
+) -> Result<WritePlan<'a>> {
+    let size = src.total_size();
+    let sections: BTreeSet<u64> = index.sections.iter().copied().collect();
+    let mut boundaries = sections.clone();
+    boundaries.insert(size);
+    // The latest entry for each object: sections are newest first.
+    let mut live = BTreeMap::new();
+    for section in index.xrefs.iter().rev() {
+        for (id, entry) in section.entries()? {
+            if let Entry::Normal { offset, .. } = entry {
+                boundaries.insert(offset);
+            }
+            live.insert(id, entry);
+        }
+    }
+    live.retain(|&id, entry| {
+        id != 0
+            && !matches!(entry, Entry::Free)
+            && !matches!(entry, Entry::Normal { offset, .. } if sections.contains(offset))
+    });
+    for (id, entry) in &index.stores {
+        if live.get(id) == Some(entry) {
+            live.remove(id);
+        }
+    }
+    let keep_xmp = matches!(updates.xmp(), MetadataUpdate::Keep);
+    if let Some((id, entry)) = &index.metadata {
+        if !keep_xmp && live.get(id) == Some(entry) {
+            live.remove(id);
+        }
+    }
+    live.remove(&context.root().0);
+
+    // The kept XMP stream's payload, which stays an item where it lands.
+    let xmp = if keep_xmp {
+        src.item(ItemKind::Xmp)?
+            .map(|item| (item.clone(), first_offset(item)))
+    } else {
+        None
+    };
+    let mut placed_xmp = xmp.is_none();
+    let mut encrypted_streams = BTreeMap::new();
+    let mut objects: Vec<(u64, u32, u16)> = live
+        .iter()
+        .filter_map(|(&id, entry)| match *entry {
+            Entry::Normal { offset, generation } => Some((offset, id, generation)),
+            _ => None,
+        })
+        .collect();
+    objects.sort_unstable();
+
+    b.copy_segment(SegmentId::from_index(0)?)?;
+    let mut position = HEADER_LEN;
+    let mut entries = BTreeMap::new();
+    let mut run: Vec<Text<'a>> = Vec::new();
+    for (offset, id, generation) in objects {
+        let end = boundaries
+            .range(offset + 1..)
+            .next()
+            .copied()
+            .ok_or_else(|| invalid("object outside the file"))?;
+        if offset < HEADER_LEN {
+            return Err(invalid("object inside the PDF header"));
+        }
+        entries.insert(
+            id,
+            Entry::Normal {
+                offset: position,
+                generation,
+            },
+        );
+        let mut from = offset;
+        if let Some((item, payload)) = &xmp {
+            let len = item.len();
+            if !placed_xmp && *payload >= offset && payload + len <= end {
+                run.push(Text::Copy(ByteRange::new(from, payload - from)?));
+                flush(&mut b, &mut run)?;
+                let segment = b.shape(SegmentKind::Metadata, Name::None, 0, len, 0)?;
+                b.copy(segment, Role::Payload, ByteRange::new(*payload, len)?);
+                b.item(item.info().clone(), &[segment])?;
+                if let Some(encrypted) = state.encrypted_streams.get(payload) {
+                    encrypted_streams.insert(position + (payload - offset), encrypted.clone());
+                }
+                from = payload + len;
+                placed_xmp = true;
+            }
+        }
+        run.push(Text::Copy(ByteRange::new(from, end - from)?));
+        position = add(position, end - offset)?;
+    }
+    if !placed_xmp {
+        return Err(invalid("the XMP stream is not where its object is"));
+    }
+    for (&id, entry) in &live {
+        if let Entry::Compressed { container, .. } = *entry {
+            if !matches!(entries.get(&container), Some(Entry::Normal { .. })) {
+                return Err(invalid("compressed object outside a kept object stream"));
+            }
+            entries.insert(id, *entry);
+        }
+    }
+    let tail = write::Tail::Consolidated {
+        start: position,
+        entries,
+    };
+    let revision = write::revision(context, size, updates, &c2pa, &tail)?;
+    append_revision(
+        &mut b,
+        &mut run,
+        revision.pieces,
+        updates,
+        &c2pa,
+        &mut encrypted_streams,
+    )?;
     b.attach(PdfState {
         edit: write::State::Ready(Arc::new(revision.context)),
         encrypted: state.encrypted,
         encrypted_streams: Arc::new(encrypted_streams),
     });
     b.finish()
+}
+
+fn add(a: u64, b: u64) -> Result<u64> {
+    a.checked_add(b)
+        .ok_or_else(|| invalid("PDF output offset overflow"))
 }
 
 /// The offset the final `startxref` gives, which must be in the last [`TAIL`] bytes.

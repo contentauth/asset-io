@@ -1126,3 +1126,179 @@ mod update_manifests {
         assert_eq!(combined(&patched), Some(signed));
     }
 }
+
+mod consolidate {
+    use std::io::Cursor;
+
+    use asset_io::{
+        containers::pdf::PdfUpdates, testing::c2pa_store, Asset, Error, NullSink, Updates,
+    };
+
+    /// `bytes` written with `updates`, and the structure the write planned.
+    fn write(bytes: &[u8], updates: &Updates) -> asset_io::Result<(Vec<u8>, asset_io::Structure)> {
+        let mut output = Vec::new();
+        let planned = Asset::open(Cursor::new(bytes), Some("pdf"))?.write(
+            &mut output,
+            updates,
+            &mut NullSink,
+        )?;
+        Ok((output, planned))
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// The fixture with a store written in two revisions: the first manifest, then
+    /// a second one appended to it.
+    fn two_revisions() -> Vec<u8> {
+        let mut pdf = super::Pdf::new();
+        pdf.object(1, 0, b"<< /Type /Catalog /Metadata 2 0 R >>");
+        pdf.stream(2, "/Type /Metadata /Subtype /XML /Length 6", b"<xmp/>");
+        pdf.finish("/Root 1 0 R");
+        let (first, _) = write(
+            &pdf.bytes,
+            &Updates::new().set_c2pa(c2pa_store(&[&[0x11; 64]])),
+        )
+        .unwrap();
+        let (second, _) = write(
+            &first,
+            &Updates::new().set_c2pa(c2pa_store(&[&[0x11; 64], &[0x22; 64]])),
+        )
+        .unwrap();
+        second
+    }
+
+    #[test]
+    fn a_consolidated_write_holds_one_store_and_no_earlier_manifests() {
+        let source = two_revisions();
+        let xmp = Asset::open(Cursor::new(&source), Some("pdf"))
+            .unwrap()
+            .xmp()
+            .unwrap();
+        assert!(contains(&source, &[0x11; 64]) && contains(&source, &[0x22; 64]));
+
+        // A redaction: a store that does not extend the existing one.
+        let redacted = c2pa_store(&[&[0x33; 64]]);
+        let refused = write(&source, &Updates::new().set_c2pa(redacted.clone()));
+        assert!(matches!(refused, Err(Error::UnsupportedFeature(_))));
+
+        let (output, planned) = write(
+            &source,
+            &Updates::new().set_c2pa(redacted.clone()).consolidate(),
+        )
+        .unwrap();
+        assert!(!contains(&output, &[0x11; 64]) && !contains(&output, &[0x22; 64]));
+        assert_eq!(output.windows(9).filter(|w| *w == b"startxref").count(), 1);
+        assert!(!contains(&output, b"/Prev"));
+
+        let back = Asset::open(Cursor::new(&output), Some("pdf")).unwrap();
+        assert_eq!(back.c2pa_store().unwrap(), Some(redacted));
+        assert_eq!(
+            back.items().count(),
+            2,
+            "XMP and one store, nothing superseded"
+        );
+        assert_eq!(back.xmp().unwrap(), xmp);
+        assert_eq!(planned.segments(), back.segments());
+        assert_eq!(
+            planned.items().map(|i| i.kind()).collect::<Vec<_>>(),
+            back.items().map(|i| i.kind()).collect::<Vec<_>>()
+        );
+
+        // The structure a write returns can be consolidated without parsing the
+        // output: what consolidating needs is read from its bytes.
+        let planned = Asset::from_parts(planned, Cursor::new(output));
+        let mut again = Vec::new();
+        let store = c2pa_store(&[&[0x44; 64]]);
+        planned
+            .write(
+                &mut again,
+                &Updates::new().set_c2pa(store.clone()).consolidate(),
+                &mut NullSink,
+            )
+            .unwrap();
+        let back = Asset::open(Cursor::new(&again), Some("pdf")).unwrap();
+        assert_eq!(back.c2pa_store().unwrap(), Some(store));
+        assert!(!contains(&again, &[0x33; 64]));
+    }
+
+    /// Stores before a removal are not part of the store a reader sees, but their
+    /// bytes are still in the file; consolidating takes them out.
+    #[test]
+    fn consolidating_removes_stores_from_before_a_removal() {
+        let (removed, _) = write(&two_revisions(), &Updates::new().remove_c2pa()).unwrap();
+        assert!(contains(&removed, &[0x11; 64]));
+
+        let (output, _) = write(&removed, &Updates::new().remove_c2pa().consolidate()).unwrap();
+        assert!(!contains(&output, &[0x11; 64]) && !contains(&output, &[0x22; 64]));
+
+        let store = c2pa_store(&[&[0x33; 64]]);
+        let (set_again, _) = write(&removed, &Updates::new().set_c2pa(store.clone())).unwrap();
+        let (output, _) = write(
+            &set_again,
+            &Updates::new().set_c2pa(store.clone()).consolidate(),
+        )
+        .unwrap();
+        assert!(!contains(&output, &[0x11; 64]) && !contains(&output, &[0x22; 64]));
+        let back = Asset::open(Cursor::new(&output), Some("pdf")).unwrap();
+        assert_eq!(back.c2pa_store().unwrap(), Some(store));
+    }
+
+    #[test]
+    fn consolidating_removes_every_store_and_requires_a_store_change() {
+        let source = two_revisions();
+        let xmp = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><new/></x:xmpmeta>".to_vec();
+        let (output, _) = write(
+            &source,
+            &Updates::new()
+                .remove_c2pa()
+                .set_xmp(xmp.clone())
+                .consolidate(),
+        )
+        .unwrap();
+        assert!(!contains(&output, &[0x11; 64]) && !contains(&output, &[0x22; 64]));
+        let back = Asset::open(Cursor::new(&output), Some("pdf")).unwrap();
+        assert_eq!(back.c2pa_store().unwrap(), None);
+        assert_eq!(back.xmp().unwrap(), Some(xmp));
+
+        for updates in [
+            Updates::new().remove_xmp().consolidate(),
+            Updates::new().consolidate(),
+        ] {
+            assert!(matches!(
+                write(&source, &updates),
+                Err(Error::UnsupportedFeature(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn consolidated_encrypted_documents_stay_encrypted() {
+        let source = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/pdf_aes_128.pdf"
+        ))
+        .unwrap();
+        let original = Asset::open(Cursor::new(&source), Some("pdf")).unwrap();
+        let xmp = original.xmp().unwrap();
+        let old_store = original
+            .read_item(original.c2pa_item().unwrap().unwrap())
+            .unwrap();
+        let store = c2pa_store(&[&[0x55; 64]]);
+        let (output, planned) = write(
+            &source,
+            &Updates::new().set_c2pa(store.clone()).consolidate(),
+        )
+        .unwrap();
+        assert!(!contains(&output, &old_store));
+        assert!(contains(&output, b"/Encrypt"));
+        // The XMP stream moved; the structure the write returned still reads it.
+        let output = Asset::from_parts(planned, Cursor::new(output));
+        assert_eq!(output.xmp().unwrap(), xmp);
+        let back =
+            Asset::open(Cursor::new(output.into_source().into_inner()), Some("pdf")).unwrap();
+        assert_eq!(back.xmp().unwrap(), xmp);
+        assert_eq!(back.c2pa_store().unwrap(), Some(store));
+    }
+}

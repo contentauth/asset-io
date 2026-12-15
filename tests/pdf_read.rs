@@ -611,6 +611,88 @@ fn compressed_integer_at_end_of_object_stream_can_resolve_length() {
     assert_eq!(asset.xmp().unwrap().as_deref(), Some(b"<xmp/>".as_slice()));
 }
 
+/// A document whose XMP stream's length is in an object stream, with `extra` in
+/// its cross-reference stream's dictionary.
+fn object_stream_pdf(extra: &str) -> Vec<u8> {
+    let mut pdf = Pdf::new();
+    pdf.object(1, 0, b"<< /Type /Catalog /Metadata 2 0 R >>");
+    pdf.stream(2, "/Type /Metadata /Subtype /XML /Length 3 0 R", b"<xmp/>");
+    let data = deflate(b"3 0 6");
+    pdf.stream(
+        4,
+        &format!(
+            "/Type /ObjStm /N 1 /First 4 /Length {} /Filter /FlateDecode",
+            data.len()
+        ),
+        &data,
+    );
+    pdf.finish_stream(&format!("/Root 1 0 R {extra}"), &[(3, 4, 0)], false, false);
+    pdf.bytes
+}
+
+#[test]
+fn consolidating_with_a_huge_size_lists_only_the_objects() {
+    use asset_io::containers::pdf::PdfUpdates;
+    // A size of four billion objects, of which five exist. The cross-reference
+    // stream is last, so lengthening its dictionary moves no other object.
+    let bytes = object_stream_pdf("/Index [0 6]");
+    let at = bytes
+        .windows(8)
+        .position(|window| window == b"/Size 6 ")
+        .unwrap();
+    let bytes = [&bytes[..at], b"/Size 4000000000 ", &bytes[at + 8..]].concat();
+    let source = asset_io::Asset::open(Cursor::new(&bytes), Some("pdf")).unwrap();
+    let mut output = Vec::new();
+    source
+        .write(
+            &mut output,
+            &asset_io::Updates::new()
+                .set_c2pa(asset_io::testing::c2pa_store(&[&[0x78; 64]]))
+                .consolidate(),
+            &mut asset_io::NullSink,
+        )
+        .unwrap();
+    assert!(output.len() < bytes.len() + 1024);
+    let consolidated = asset_io::Asset::open(Cursor::new(&output), Some("pdf")).unwrap();
+    assert_eq!(
+        consolidated.xmp().unwrap().as_deref(),
+        Some(b"<xmp/>".as_slice())
+    );
+}
+
+#[test]
+fn consolidating_keeps_objects_in_object_streams() {
+    use asset_io::containers::pdf::PdfUpdates;
+    // The XMP stream's length is in an object stream, which a consolidated
+    // document keeps, so it needs a cross-reference stream.
+    let bytes = object_stream_pdf("");
+    let source = asset_io::Asset::open(Cursor::new(&bytes), Some("pdf")).unwrap();
+    let store = asset_io::testing::c2pa_store(&[&[0x77; 64]]);
+    let mut output = Vec::new();
+    let planned = source
+        .write(
+            &mut output,
+            &asset_io::Updates::new()
+                .set_c2pa(store.clone())
+                .consolidate(),
+            &mut asset_io::NullSink,
+        )
+        .unwrap();
+    assert!(!output.windows(5).any(|window| window == b"\nxref"));
+    assert_eq!(
+        output.windows(11).filter(|w| *w == b"/Type /XRef").count(),
+        1,
+        "only the new cross-reference stream"
+    );
+    let consolidated = asset_io::Asset::open(Cursor::new(&output), Some("pdf")).unwrap();
+    assert_eq!(
+        consolidated.xmp().unwrap().as_deref(),
+        Some(b"<xmp/>".as_slice())
+    );
+    assert_eq!(consolidated.c2pa_store().unwrap(), Some(store));
+    assert_eq!(planned.segments(), consolidated.segments());
+}
+
 #[test]
 fn no_metadata_is_not_an_error() {
     let mut asset = Asset::from_source(Cursor::new(document(b"<< /Type /Catalog >>", ""))).unwrap();
@@ -1259,6 +1341,28 @@ fn hybrid_reference_files_find_objects_only_their_stream_lists() {
         written.xmp().unwrap().as_deref(),
         Some(b"<new/>".as_slice())
     );
+
+    // Consolidated, the catalog is rewritten as an ordinary object, so a classic
+    // table lists everything, and no section is hybrid.
+    use asset_io::containers::pdf::PdfUpdates;
+    let store = asset_io::testing::c2pa_store(&[&[0x66; 64]]);
+    let mut output = Vec::new();
+    source
+        .write(
+            &mut output,
+            &asset_io::Updates::new()
+                .set_c2pa(store.clone())
+                .consolidate(),
+            &mut asset_io::NullSink,
+        )
+        .unwrap();
+    assert!(!output.windows(8).any(|window| window == b"/XRefStm"));
+    let consolidated = asset_io::Asset::open(Cursor::new(&output), Some("pdf")).unwrap();
+    assert_eq!(
+        consolidated.xmp().unwrap().as_deref(),
+        Some(b"<xmp/>".as_slice())
+    );
+    assert_eq!(consolidated.c2pa_store().unwrap(), Some(store));
 }
 
 // The encrypted fixtures are made by pypdf (tests/fixtures/make_pdf_encrypted.py).
