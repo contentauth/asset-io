@@ -24,7 +24,7 @@ jobs:
 
       - name: Check formatting
         run: |
-          for manifest in Cargo.toml asset-io-wasm/Cargo.toml fuzz/Cargo.toml; do
+          for manifest in Cargo.toml fuzz/Cargo.toml; do
             cargo fmt --manifest-path "$manifest" --all -- --check
           done
 
@@ -129,9 +129,9 @@ jobs:
 
       - name: Native wrapper checks
         run: |
-          cargo test --locked --manifest-path asset-io-wasm/Cargo.toml --no-default-features
-          cargo test --locked --manifest-path asset-io-wasm/Cargo.toml --all-features
-          cargo clippy --locked --manifest-path asset-io-wasm/Cargo.toml --all-features --all-targets -- -D warnings
+          cargo test --locked -p asset-io-wasm --no-default-features
+          cargo test --locked -p asset-io-wasm --all-features
+          cargo clippy --locked -p asset-io-wasm --all-features --all-targets -- -D warnings
 
       - name: Install Wasm packaging tool
         run: cargo install wasm-pack --version 0.14.0 --locked
@@ -140,7 +140,7 @@ jobs:
         run: |
           wasm-pack build asset-io-wasm --target nodejs --dev --no-opt -- --locked --target-dir "$PWD/asset-io-wasm/target"
           wasm-pack build asset-io-wasm --target web --out-dir pkg-web --dev --no-opt -- --locked --target-dir "$PWD/asset-io-wasm/target"
-          cargo build --locked --manifest-path asset-io-wasm/Cargo.toml --example inspect --target-dir asset-io-wasm/target
+          cargo build --locked -p asset-io-wasm --example inspect --target-dir asset-io-wasm/target
 
       - name: Test JavaScript-owned async reads and writes
         run: node --test asset-io-wasm/js/async.test.mjs

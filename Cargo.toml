@@ -1,7 +1,7 @@
 [workspace]
-members = [".", "asset-io-c"]
+members = [".", "asset-io-c", "asset-io-wasm"]
 # cargo-fuzz builds the fuzz targets in their own workspace with nightly.
-exclude = ["fuzz", "asset-io-wasm"]
+exclude = ["fuzz"]
 
 # Shared by every crate in the workspace, so they release with one version.
 [workspace.package]
