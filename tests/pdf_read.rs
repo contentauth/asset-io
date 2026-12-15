@@ -708,10 +708,21 @@ fn accepts_crlf_and_binary_payload_with_fake_keywords() {
 
 #[test]
 fn rejects_unsupported_features_explicitly() {
-    for extra in ["/Encrypt 9 0 R", "/XRefStm 9"] {
+    // Encryption by a handler other than the standard one, or with a password.
+    for extra in [
+        "/Encrypt << /Filter /Adobe.PubSec /V 4 /R 4 >> /ID [<00> <00>]",
+        "/Encrypt << /Filter /Standard /V 3 /R 3 >> /ID [<00> <00>]",
+    ] {
         assert!(matches!(
             parse_error(document(b"<< /Type /Catalog >>", extra)),
             Error::UnsupportedFeature(_)
+        ));
+    }
+    // An encryption dictionary or cross-reference stream that is not there is malformed.
+    for extra in ["/Encrypt 9 0 R", "/XRefStm 9"] {
+        assert!(matches!(
+            parse_error(document(b"<< /Type /Catalog >>", extra)),
+            Error::InvalidFormat(_)
         ));
     }
     for extra in [
@@ -1171,4 +1182,168 @@ fn a_sink_that_skips_the_store_sees_exactly_the_rest() {
     let mut sink = SkipStore(Vec::new(), store);
     asset.structure.read(&mut asset.source, &mut sink).unwrap();
     assert_eq!(sink.0, expected);
+}
+
+/// A hybrid-reference file: the catalog is in an object stream that only the
+/// `XRefStm` cross-reference stream lists. The classic table marks it free, as
+/// hybrid files do so that older readers pass it over.
+fn hybrid_pdf(stream_rows: &[u8], index: &str, xref_stm: bool) -> Vec<u8> {
+    let mut pdf = Pdf::new();
+    pdf.stream(2, "/Type /Metadata /Subtype /XML /Length 6", b"<xmp/>");
+    let header = b"1 0 ";
+    let mut objects = header.to_vec();
+    objects.extend_from_slice(b"<< /Type /Catalog /Metadata 2 0 R >>");
+    pdf.stream(
+        3,
+        &format!(
+            "/Type /ObjStm /N 1 /First {} /Length {}",
+            header.len(),
+            objects.len()
+        ),
+        &objects,
+    );
+    let offset = pdf.bytes.len();
+    pdf.stream(
+        4,
+        &format!(
+            "/Type /XRef /Size 5 /W [1 4 2] /Index [{index}] /Length {}",
+            stream_rows.len()
+        ),
+        stream_rows,
+    );
+    pdf.entries.insert(1, (0, 0, false));
+    let extra = if xref_stm {
+        format!("/Root 1 0 R /XRefStm {offset}")
+    } else {
+        "/Root 1 0 R".to_string()
+    };
+    pdf.finish(&extra);
+    pdf.bytes
+}
+
+#[test]
+fn hybrid_reference_files_find_objects_only_their_stream_lists() {
+    // Object 1 is at index 0 of object stream 3.
+    let catalog = [2, 0, 0, 0, 3, 0, 0];
+    let bytes = hybrid_pdf(&catalog, "1 1", true);
+    let mut asset = Asset::from_source(Cursor::new(bytes.clone())).unwrap();
+    assert_eq!(asset.xmp().unwrap().as_deref(), Some(b"<xmp/>".as_slice()));
+
+    // Without the stream, the catalog is a free object.
+    assert!(matches!(
+        parse_error(hybrid_pdf(&catalog, "1 1", false)),
+        Error::InvalidFormat(_)
+    ));
+
+    // An object the table has in use is found there, whatever the stream says.
+    let mut rows = catalog.to_vec();
+    rows.extend_from_slice(&[2, 0, 0, 0, 3, 0, 9]);
+    let mut asset = Asset::from_source(Cursor::new(hybrid_pdf(&rows, "1 2", true))).unwrap();
+    assert_eq!(asset.xmp().unwrap().as_deref(), Some(b"<xmp/>".as_slice()));
+
+    // An appended revision reads back, and its trailer does not claim the stream.
+    let source = asset_io::Asset::open(Cursor::new(&bytes), Some("pdf")).unwrap();
+    let mut output = Vec::new();
+    source
+        .write(
+            &mut output,
+            &asset_io::Updates::new().set_xmp(b"<new/>".to_vec()),
+            &mut asset_io::NullSink,
+        )
+        .unwrap();
+    assert!(!output[bytes.len()..]
+        .windows(8)
+        .any(|window| window == b"/XRefStm"));
+    let written = asset_io::Asset::open(Cursor::new(&output), Some("pdf")).unwrap();
+    assert_eq!(
+        written.xmp().unwrap().as_deref(),
+        Some(b"<new/>".as_slice())
+    );
+}
+
+// The encrypted fixtures are made by pypdf (tests/fixtures/make_pdf_encrypted.py).
+const ENCRYPTED_XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF/></x:xmpmeta>";
+const ENCRYPTED_STORE: &[u8] = b"placeholder C2PA store for encrypted PDF tests";
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/tests/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+#[test]
+fn encrypted_pdfs_that_open_without_a_password_are_read() {
+    for (name, method) in [
+        ("pdf_rc4_40.pdf", "RC4"),
+        ("pdf_rc4_128.pdf", "RC4"),
+        ("pdf_aes_128.pdf", "AESV2"),
+        ("pdf_aes_256.pdf", "AESV3"),
+        ("pdf_aes_256_r5.pdf", "AESV3"),
+        // These open with an empty owner password, not the user password.
+        ("pdf_rc4_owner.pdf", "RC4"),
+        ("pdf_aes_256_owner.pdf", "AESV3"),
+    ] {
+        let bytes = fixture(name);
+        let asset = asset_io::Asset::open(Cursor::new(bytes.clone()), Some("pdf")).unwrap();
+        assert_eq!(
+            asset.xmp().unwrap().as_deref(),
+            Some(ENCRYPTED_XMP),
+            "{name}"
+        );
+        assert_eq!(
+            asset.c2pa_store().unwrap().as_deref(),
+            Some(ENCRYPTED_STORE),
+            "{name}"
+        );
+        // The stored bytes are the encrypted ones, which a hash covers; the item
+        // says how they are encrypted.
+        let item = asset.c2pa_item().unwrap().unwrap();
+        assert_eq!(
+            item.transfer(),
+            &TransferEncoding::unknown(method).unwrap(),
+            "{name}"
+        );
+        assert_ne!(asset.read_item(item).unwrap(), ENCRYPTED_STORE, "{name}");
+
+        // Encrypted documents are read, not written; a write that changes nothing
+        // is still a copy.
+        let refused = asset.write(
+            &mut Vec::new(),
+            &asset_io::Updates::new().remove_xmp(),
+            &mut asset_io::NullSink,
+        );
+        assert!(
+            matches!(refused, Err(Error::UnsupportedFeature(_))),
+            "{name}"
+        );
+        let mut copy = Vec::new();
+        asset
+            .write(
+                &mut copy,
+                &asset_io::Updates::new(),
+                &mut asset_io::NullSink,
+            )
+            .unwrap();
+        assert_eq!(copy, bytes, "{name}");
+        assert!(matches!(
+            asset.patch(item, ENCRYPTED_STORE),
+            Err(Error::UnsupportedFeature(_))
+        ));
+    }
+}
+
+#[test]
+fn encrypted_pdfs_that_need_a_password_are_unsupported() {
+    let error = asset_io::Asset::open(
+        Cursor::new(fixture("unsupported/pdf_password.pdf")),
+        Some("pdf"),
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::UnsupportedFeature(reason) if reason.contains("password")),
+        "{error}"
+    );
 }

@@ -26,6 +26,19 @@ a document-level C2PA attachment association using classic cross-reference
 tables. Its `manifest` payload is a placeholder, not a valid C2PA manifest. It is
 used directly by the PDF integration tests and can seed the parsing fuzzer.
 
+## Encrypted PDF Fixtures
+
+`pdf_rc4_40.pdf`, `pdf_rc4_128.pdf`, `pdf_aes_128.pdf`, `pdf_aes_256.pdf`,
+`pdf_aes_256_r5.pdf`, `pdf_rc4_owner.pdf` and `pdf_aes_256_owner.pdf` are
+synthetic one-page PDFs, each with an XMP stream and a placeholder C2PA store,
+encrypted by [pypdf](https://pypdf.readthedocs.io/) with the standard security
+handler. They open without a password: the `_owner` files with an empty owner
+password, the others with an empty user password.
+`unsupported/pdf_password.pdf` needs a password, so it is kept out of the
+directory the conformance test reads. `make_pdf_encrypted.py` regenerates them;
+pypdf, an independent implementation, made them, so the reader is not tested
+against its own encryptor.
+
 ## TIFF Reference Fixture
 
 `tiff_multipage.tif` is the unmodified `sdk/tests/fixtures/MultiPage.tif` from

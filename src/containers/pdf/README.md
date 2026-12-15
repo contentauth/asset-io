@@ -6,7 +6,9 @@ This is **not a general PDF parser, renderer, sanitizer, or C2PA validator**.
 ## Reading and Metadata Discovery
 
 PDF 1.0-1.7 and 2.0 headers are recognized at byte zero. The reader follows
-classic tables, cross-reference streams, and incremental `/Prev` chains,
+classic tables, cross-reference streams, hybrid-reference sections (a classic
+table whose trailer's `/XRefStm` names a cross-reference stream for the objects
+in object streams), and incremental `/Prev` chains,
 resolving the current catalog's `/Metadata` and document-level `/AF` C2PA
 association. Cross-reference streams remain compact tables; compressed object
 streams are decoded on demand, with only one object stream cached during
@@ -30,7 +32,7 @@ predictor columns.
 Single `/Crypt` filters with absent or null `/DecodeParms`, or a parameter
 dictionary whose `/Name` is absent or `/Identity`, are supported as unencoded
 data (`TransferEncoding::Identity`). Named non-Identity crypt filters are
-rejected; this does not add encryption support.
+rejected.
 
 `Structure::read_item`, `read_range`, a `Sink`, and optional memory mapping
 (`slice_item`) give streaming or borrowed access to **physical file bytes**. For
@@ -61,10 +63,37 @@ document. The walk back ends at a revision whose catalog lists no store, so
 `remove_c2pa` leaves a document with no store, and a store added after it starts
 again; the removed stores remain in the file as ordinary data.
 
-Encryption, hybrid-reference files, external metadata streams, other filter
-types/chains, and other predictor layouts remain unsupported. Recognized
+External metadata streams, other filter types/chains, and other predictor
+layouts remain unsupported. Recognized
 unsupported features return `Error::UnsupportedFeature`, not an empty metadata
 result. Page/content streams are neither decoded nor executed.
+
+## Encrypted Documents
+
+Documents encrypted with the standard security handler are read when they open
+without a password: with an empty user password, or an empty owner password,
+as many documents that only restrict permissions are. Revisions 2 to 4 (RC4 and
+AES-128, `V2` and `AESV2` crypt filters) and 5 and 6 (AES-256, `AESV3`) are
+supported. A document that needs a password, or another security handler, is
+`Error::UnsupportedFeature`. Permissions are not enforced.
+
+Strings in ordinary objects and the data of object streams are decrypted as they
+are read. Cross-reference streams and the encryption dictionary are not
+encrypted. An encrypted metadata stream's item holds the encrypted bytes, which
+is what a hash covers, and its transfer encoding is
+`TransferEncoding::Unknown` with the crypt method (`RC4`, `AESV2` or `AESV3`).
+`Structure::xmp`, `c2pa_store` and `read_content` decrypt it, then inflate it if
+it is compressed. A stream with an Identity crypt filter, and XMP when
+`/EncryptMetadata` is false, are not encrypted, and read as in any document.
+C2PA 2.5 (A.4.1) requires a store embedded in an encrypted PDF to use an
+Identity crypt filter.
+
+Encrypted documents are read, not written: a write that changes anything is
+`Error::UnsupportedFeature` (a write that changes nothing is still a copy).
+Patching an encrypted item in place is refused; an unencrypted (Identity) C2PA
+placeholder can still be filled with `patch_exact` or `patch_c2pa_store`.
+
+The `pdf` feature uses the pure-Rust `md5`, `aes` and `sha2` crates for this.
 
 ## Resource Limits and Decompression Safety
 

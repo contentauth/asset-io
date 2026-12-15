@@ -264,6 +264,7 @@ async fn prepare(
         b"DecodeParms",
         b"Prev",
         b"Size",
+        b"XRefStm",
     ] {
         trailer.remove(key);
     }
@@ -272,15 +273,16 @@ async fn prepare(
         .iter()
         .map(|xref| match xref {
             Xrefs::Classic(entries) => entries.len(),
-            Xrefs::Stream { ranges, .. } => ranges.iter().map(|&(_, count)| count as usize).sum(),
+            Xrefs::Hybrid { table, stream } => table.len() + stream_entries(stream),
+            Xrefs::Stream { .. } => stream_entries(xref),
         })
         .sum();
     let used_classic: usize = parser
         .xrefs
         .iter()
         .map(|xref| match xref {
-            Xrefs::Classic(entries) => entries.len(),
-            _ => 0,
+            Xrefs::Classic(entries) | Xrefs::Hybrid { table: entries, .. } => entries.len(),
+            Xrefs::Stream { .. } => 0,
         })
         .sum();
     Ok(Context {
@@ -303,6 +305,14 @@ async fn prepare(
             classic: MAX_CLASSIC_ENTRIES - used_classic,
         },
     })
+}
+
+/// How many entries a cross-reference stream lists.
+fn stream_entries(xref: &Xrefs) -> usize {
+    match xref {
+        Xrefs::Stream { ranges, .. } => ranges.iter().map(|&(_, count)| count as usize).sum(),
+        _ => 0,
+    }
 }
 
 fn serialize(value: &Value, output: &mut Vec<u8>) -> Result<()> {
