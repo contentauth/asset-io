@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/contentauth/asset-io/compare/v0.8.1...v0.9.0) - 2026-12-15
+
+### Added
+
+- *(pdf)* Adds support for hybrid and encrypted pdfs ([#61](https://github.com/contentauth/asset-io/pull/61))
+- *(c_ffi)* report host I/O failures and drive operations from a worker thread ([#60](https://github.com/contentauth/asset-io/pull/60))
+- Makes `Asset` independent of how I/O is done. Expose through C and Wasm. ([#59](https://github.com/contentauth/asset-io/pull/59))
+- *(zip)* add ZIP container handler with collection-hash ranges ([#56](https://github.com/contentauth/asset-io/pull/56))
+
+### Fixed
+
+- #43 handle bmff with no ftyp ([#58](https://github.com/contentauth/asset-io/pull/58))
+
+### Other
+
+- make asset-io-wasm a workspace member ([#63](https://github.com/contentauth/asset-io/pull/63))
+
+### Performance
+
+- *(jpeg)* add metadata-only parsing to skip image data ([#62](https://github.com/contentauth/asset-io/pull/62))
+
 ## [0.8.1](https://github.com/contentauth/asset-io/compare/v0.8.0...v0.8.1) - 2026-11-24
 
 ### Fixed
