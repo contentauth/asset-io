@@ -1273,18 +1273,23 @@ fn fixture(name: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// The encrypted fixtures that open without a password: their crypt method, and
+/// whether they have crypt filters (encryption version 4 and later), which a
+/// C2PA store needs.
+const OPENABLE: [(&str, &str, bool); 7] = [
+    ("pdf_rc4_40.pdf", "RC4", false),
+    ("pdf_rc4_128.pdf", "RC4", false),
+    ("pdf_aes_128.pdf", "AESV2", true),
+    ("pdf_aes_256.pdf", "AESV3", true),
+    ("pdf_aes_256_r5.pdf", "AESV3", true),
+    // These open with an empty owner password, not the user password.
+    ("pdf_rc4_owner.pdf", "RC4", false),
+    ("pdf_aes_256_owner.pdf", "AESV3", true),
+];
+
 #[test]
 fn encrypted_pdfs_that_open_without_a_password_are_read() {
-    for (name, method) in [
-        ("pdf_rc4_40.pdf", "RC4"),
-        ("pdf_rc4_128.pdf", "RC4"),
-        ("pdf_aes_128.pdf", "AESV2"),
-        ("pdf_aes_256.pdf", "AESV3"),
-        ("pdf_aes_256_r5.pdf", "AESV3"),
-        // These open with an empty owner password, not the user password.
-        ("pdf_rc4_owner.pdf", "RC4"),
-        ("pdf_aes_256_owner.pdf", "AESV3"),
-    ] {
+    for (name, method, _) in OPENABLE {
         let bytes = fixture(name);
         let asset = asset_io::Asset::open(Cursor::new(bytes.clone()), Some("pdf")).unwrap();
         assert_eq!(
@@ -1306,18 +1311,10 @@ fn encrypted_pdfs_that_open_without_a_password_are_read() {
             "{name}"
         );
         assert_ne!(asset.read_item(item).unwrap(), ENCRYPTED_STORE, "{name}");
-
-        // Encrypted documents are read, not written; a write that changes nothing
-        // is still a copy.
-        let refused = asset.write(
-            &mut Vec::new(),
-            &asset_io::Updates::new().remove_xmp(),
-            &mut asset_io::NullSink,
-        );
-        assert!(
-            matches!(refused, Err(Error::UnsupportedFeature(_))),
-            "{name}"
-        );
+        assert!(matches!(
+            asset.patch(item, ENCRYPTED_STORE),
+            Err(Error::UnsupportedFeature(_))
+        ));
         let mut copy = Vec::new();
         asset
             .write(
@@ -1327,10 +1324,103 @@ fn encrypted_pdfs_that_open_without_a_password_are_read() {
             )
             .unwrap();
         assert_eq!(copy, bytes, "{name}");
-        assert!(matches!(
-            asset.patch(item, ENCRYPTED_STORE),
-            Err(Error::UnsupportedFeature(_))
-        ));
+    }
+}
+
+#[test]
+fn encrypted_pdfs_take_encrypted_xmp_revisions() {
+    let xmp = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><new/></x:xmpmeta>".to_vec();
+    for (name, method, _) in OPENABLE {
+        let source = asset_io::Asset::open(Cursor::new(fixture(name)), Some("pdf")).unwrap();
+        let mut output = Vec::new();
+        let written = source
+            .write(
+                &mut output,
+                &asset_io::Updates::new().set_xmp(xmp.clone()),
+                &mut asset_io::NullSink,
+            )
+            .unwrap();
+        // The new stream is encrypted like the rest of the document.
+        let output = asset_io::Asset::from_parts(written, Cursor::new(output));
+        let item = output.require_item(ItemKind::Xmp).unwrap();
+        assert_eq!(item.transfer(), &TransferEncoding::unknown(method).unwrap());
+        assert_ne!(output.read_item(item).unwrap(), xmp, "{name}");
+        // The structure the write returned reads it, as a fresh parse does.
+        assert_eq!(
+            output.xmp().unwrap().as_deref(),
+            Some(xmp.as_slice()),
+            "{name}"
+        );
+        let reparsed =
+            asset_io::Asset::open(Cursor::new(output.into_source().into_inner()), Some("pdf"))
+                .unwrap();
+        assert_eq!(
+            reparsed.xmp().unwrap().as_deref(),
+            Some(xmp.as_slice()),
+            "{name}"
+        );
+        assert_eq!(
+            reparsed.c2pa_store().unwrap().as_deref(),
+            Some(ENCRYPTED_STORE),
+            "{name}"
+        );
+
+        // Empty XMP is an empty stream, unencrypted, as in any document.
+        let mut output = Vec::new();
+        let written = source
+            .write(
+                &mut output,
+                &asset_io::Updates::new().set_xmp(Vec::new()),
+                &mut asset_io::NullSink,
+            )
+            .unwrap();
+        assert_eq!(written.total_size(), output.len() as u64, "{name}");
+        let reparsed = asset_io::Asset::open(Cursor::new(output), Some("pdf")).unwrap();
+        assert_eq!(reparsed.xmp().unwrap(), None, "{name}");
+        assert_eq!(
+            reparsed.c2pa_store().unwrap().as_deref(),
+            Some(ENCRYPTED_STORE),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn encrypted_pdfs_take_unencrypted_c2pa_stores_where_crypt_filters_allow() {
+    let placeholder = asset_io::testing::c2pa_store(&[&[0; 64]]);
+    let signed = asset_io::testing::c2pa_store(&[&[7; 64]]);
+    for (name, _, crypt_filters) in OPENABLE {
+        let source = asset_io::Asset::open(Cursor::new(fixture(name)), Some("pdf")).unwrap();
+        let updates = asset_io::Updates::new().set_c2pa(placeholder.clone());
+        let mut output = Vec::new();
+        let written = source.write(&mut output, &updates, &mut asset_io::NullSink);
+        if !crypt_filters {
+            // C2PA 2.5 (A.4.1) requires an Identity crypt filter, which these lack.
+            assert!(
+                matches!(written, Err(Error::UnsupportedFeature(_))),
+                "{name}"
+            );
+            continue;
+        }
+        // The store is not encrypted, so its placeholder can be filled in place.
+        let output = asset_io::Asset::from_parts(written.unwrap(), Cursor::new(output));
+        let item = output.c2pa_item().unwrap().unwrap();
+        assert_eq!(item.transfer(), &TransferEncoding::Identity, "{name}");
+        assert_eq!(output.read_item(item).unwrap(), placeholder, "{name}");
+        output.patch_c2pa_store(&signed).unwrap();
+        let patched =
+            asset_io::Asset::open(Cursor::new(output.into_source().into_inner()), Some("pdf"))
+                .unwrap();
+        assert_eq!(
+            patched.c2pa_store().unwrap(),
+            Some(signed.clone()),
+            "{name}"
+        );
+        assert_eq!(
+            patched.xmp().unwrap().as_deref(),
+            Some(ENCRYPTED_XMP),
+            "{name}"
+        );
     }
 }
 

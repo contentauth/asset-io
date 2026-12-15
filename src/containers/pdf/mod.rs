@@ -1378,11 +1378,6 @@ fn plan<'a>(
     if let Some(refusal) = state.edit.refusal() {
         return Err(refusal);
     }
-    if state.encrypted {
-        return Err(Error::UnsupportedFeature(
-            "writing encrypted PDFs (in-place patches of unencrypted C2PA stores are supported)",
-        ));
-    }
     let write::State::Ready(context) = &state.edit else {
         return Err(invalid("missing editable PDF context"));
     };
@@ -1397,6 +1392,9 @@ fn plan<'a>(
     };
     // With a new store, the earlier ones are read before it. An empty one is nothing.
     let supersedes = matches!(&c2pa, write::C2pa::Set(data) if !data.is_empty());
+    // Encrypted streams keep their offsets in the output, which begins with the
+    // source unchanged; new ones are added where they land.
+    let mut encrypted_streams = (*state.encrypted_streams).clone();
     let mut run: Vec<Text<'a>> = Vec::new();
     for (i, seg) in segments.iter().enumerate() {
         let id = SegmentId::from_index(i)?;
@@ -1423,8 +1421,8 @@ fn plan<'a>(
     for piece in revision.pieces {
         match piece {
             write::Piece::Syntax(bytes) => run.push(Text::Put(Cow::Owned(bytes))),
-            write::Piece::Stream(kind) => {
-                let data: Cow<'a, [u8]> = match (kind, &c2pa) {
+            write::Piece::Stream(kind, encrypted) => {
+                let plain: Cow<'a, [u8]> = match (kind, &c2pa) {
                     (ItemKind::C2pa, write::C2pa::Set(data)) => data.clone(),
                     (ItemKind::Xmp, _) => match updates.xmp() {
                         MetadataUpdate::Set(data) => Cow::Borrowed(data.as_slice()),
@@ -1433,12 +1431,22 @@ fn plan<'a>(
                     _ => return Err(invalid("write plan payload missing")),
                 };
                 // An empty stream holds nothing to expose.
-                if !data.is_empty() {
-                    flush(&mut b, &mut run)?;
-                    let id =
-                        b.put_segment(SegmentKind::Metadata, Name::None, &[][..], data, &[][..])?;
-                    b.item(item_info(kind), &[id])?;
+                if plain.is_empty() {
+                    continue;
                 }
+                let (data, info) = match encrypted {
+                    Some((offset, bytes, cipher)) => {
+                        let transfer = TransferEncoding::unknown(cipher.method().label())
+                            .ok_or_else(|| invalid("invalid crypt method label"))?;
+                        encrypted_streams.insert(offset, (cipher, None));
+                        (Cow::Owned(bytes), item_info(kind).transfer(transfer))
+                    }
+                    None => (plain, item_info(kind)),
+                };
+                flush(&mut b, &mut run)?;
+                let id =
+                    b.put_segment(SegmentKind::Metadata, Name::None, &[][..], data, &[][..])?;
+                b.item(info, &[id])?;
             }
         }
     }
@@ -1446,8 +1454,8 @@ fn plan<'a>(
     b.carry_items(|item| !(supersedes && item.kind() == ItemKind::C2pa));
     b.attach(PdfState {
         edit: write::State::Ready(Arc::new(revision.context)),
-        encrypted: false,
-        encrypted_streams: Arc::default(),
+        encrypted: state.encrypted,
+        encrypted_streams: Arc::new(encrypted_streams),
     });
     b.finish()
 }

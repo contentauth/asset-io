@@ -88,10 +88,24 @@ it is compressed. A stream with an Identity crypt filter, and XMP when
 C2PA 2.5 (A.4.1) requires a store embedded in an encrypted PDF to use an
 Identity crypt filter.
 
-Encrypted documents are read, not written: a write that changes anything is
-`Error::UnsupportedFeature` (a write that changes nothing is still a copy).
-Patching an encrypted item in place is refused; an unencrypted (Identity) C2PA
-placeholder can still be filled with `patch_exact` or `patch_c2pa_store`.
+A revision appended to an encrypted document keeps its encryption: the trailer
+keeps `/Encrypt` and `/ID`, and every string in a new object is encrypted with
+that object's key. New XMP is encrypted, unless the document leaves metadata
+unencrypted. A new C2PA store is not: it has an Identity crypt filter, as C2PA
+2.5 (A.4.1) requires, so it stays readable and its placeholder can be filled in
+place with `patch_exact` or `patch_c2pa_store`. Crypt filters exist from
+encryption version 4, so setting a C2PA store in a document encrypted with
+version 1 or 2 is `Error::UnsupportedFeature`; XMP can still be set. Patching an
+encrypted item in place is refused. The document is never decrypted as a whole:
+its original bytes are copied unchanged. The structure a write returns reads the
+new encrypted XMP without parsing the output again.
+
+AES initialization vectors are derived from the object's key, its number and
+the data, so writes are reproducible; identical data in the same object
+encrypts identically. Some readers (pypdf) decrypt every stream with the
+document's stream filter and ignore a stream's Identity crypt filter, so they
+cannot read such a store; readers that follow ISO 32000-2 7.4.10, such as lopdf,
+do.
 
 The `pdf` feature uses the pure-Rust `md5`, `aes` and `sha2` crates for this.
 

@@ -12,12 +12,13 @@
 // each license.
 
 //! The standard security handler (ISO 32000-2, 7.6.4): opening a document that
-//! needs no password, and decrypting its strings and streams.
+//! needs no password, decrypting its strings and streams, and encrypting what a
+//! revision appends.
 //!
 //! Many encrypted PDFs have an empty user password: they open in any viewer, and
 //! the encryption only states permissions. Those are read here; a document that
-//! asks for a password is [`Error::UnsupportedFeature`]. Encrypted documents are
-//! read, not written.
+//! asks for a password is [`Error::UnsupportedFeature`]. Permissions are not
+//! enforced: an appended revision keeps the document's encryption as it is.
 
 use aes::{
     cipher::{consts::U16, BlockCipherDecrypt, BlockCipherEncrypt, BlockSizeUser, KeyInit},
@@ -78,6 +79,9 @@ pub(super) struct Security {
     streams: Method,
     files: Method,
     encrypt_metadata: bool,
+    /// Whether the document has crypt filters (version 4 and later), so a stream
+    /// can be left unencrypted with an Identity crypt filter.
+    crypt_filters: bool,
 }
 
 /// The key and method for one object's strings or one stream.
@@ -207,7 +211,13 @@ impl Security {
             streams,
             files,
             encrypt_metadata,
+            crypt_filters: version >= 4,
         })
+    }
+
+    /// Whether a stream can be left unencrypted with an Identity crypt filter.
+    pub(super) fn crypt_filters(&self) -> bool {
+        self.crypt_filters
     }
 
     /// The method a stream of `content` is encrypted with, when it names no crypt
@@ -488,6 +498,31 @@ fn cbc_decrypt_no_padding<C: BlockCipherDecrypt + BlockSizeUser<BlockSize = U16>
     Ok(())
 }
 
+fn cbc_encrypt<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + KeyInit>(
+    key: &[u8],
+    iv: &[u8; 16],
+    data: &[u8],
+) -> Vec<u8> {
+    let cipher = C::new_from_slice(key).expect("AES key of the cipher's length");
+    let pad = 16 - data.len() % 16;
+    let mut out = Vec::with_capacity(16 + data.len() + pad);
+    out.extend_from_slice(iv);
+    out.extend_from_slice(data);
+    out.resize(16 + data.len() + pad, pad as u8);
+    let mut chain = *iv;
+    for chunk in out[16..].as_chunks_mut::<16>().0 {
+        for (byte, previous) in chunk.iter_mut().zip(chain) {
+            *byte ^= previous;
+        }
+        let mut block = aes::Block::default();
+        block.copy_from_slice(chunk);
+        cipher.encrypt_block(&mut block);
+        chunk.copy_from_slice(&block);
+        chain.copy_from_slice(&block);
+    }
+    out
+}
+
 impl Cipher {
     /// The crypt filter method, which labels an encrypted item.
     pub(super) fn method(&self) -> Method {
@@ -526,9 +561,38 @@ impl Cipher {
         }
     }
 
+    /// Encrypt a string or a stream's data. The AES initialization vector is
+    /// derived from the key, the object and the data, so a write is reproducible;
+    /// only identical data in the same object encrypts identically.
+    pub(super) fn encrypt(&self, data: &[u8]) -> Vec<u8> {
+        match self.method {
+            Method::Identity => data.to_vec(),
+            Method::Rc4 => rc4(&self.key, data),
+            Method::AesV2 | Method::AesV3 => {
+                let mut hasher = Sha256::new();
+                hasher.update(&self.key);
+                hasher.update(self.reference.0.to_le_bytes());
+                hasher.update(self.reference.1.to_le_bytes());
+                hasher.update(data);
+                let mut iv = [0; 16];
+                iv.copy_from_slice(&hasher.finalize()[..16]);
+                if self.method == Method::AesV2 {
+                    cbc_encrypt::<Aes128>(&self.key, &iv, data)
+                } else {
+                    cbc_encrypt::<Aes256>(&self.key, &iv, data)
+                }
+            }
+        }
+    }
+
     /// Decrypt every string in `value`, in place.
     pub(super) fn decrypt_strings(&self, value: &mut Value) -> Result<()> {
         self.map_strings(value, 0, &|data| self.decrypt(data))
+    }
+
+    /// Encrypt every string in `value`, in place.
+    pub(super) fn encrypt_strings(&self, value: &mut Value) -> Result<()> {
+        self.map_strings(value, 0, &|data| Ok(self.encrypt(data)))
     }
 
     fn map_strings(
@@ -562,59 +626,6 @@ impl Cipher {
 mod tests {
     use super::*;
 
-    // Encryption, to have data to decrypt.
-
-    fn cbc_encrypt<C: BlockCipherEncrypt + BlockSizeUser<BlockSize = U16> + KeyInit>(
-        key: &[u8],
-        iv: &[u8; 16],
-        data: &[u8],
-    ) -> Vec<u8> {
-        let cipher = C::new_from_slice(key).expect("AES key of the cipher's length");
-        let pad = 16 - data.len() % 16;
-        let mut out = Vec::with_capacity(16 + data.len() + pad);
-        out.extend_from_slice(iv);
-        out.extend_from_slice(data);
-        out.resize(16 + data.len() + pad, pad as u8);
-        let mut chain = *iv;
-        for chunk in out[16..].as_chunks_mut::<16>().0 {
-            for (byte, previous) in chunk.iter_mut().zip(chain) {
-                *byte ^= previous;
-            }
-            let mut block = aes::Block::default();
-            block.copy_from_slice(chunk);
-            cipher.encrypt_block(&mut block);
-            chunk.copy_from_slice(&block);
-            chain.copy_from_slice(&block);
-        }
-        out
-    }
-
-    impl Cipher {
-        /// Encrypt a string or a stream's data. The AES initialization vector is
-        /// derived from the key, the object and the data, so a write is reproducible;
-        /// only identical data in the same object encrypts identically.
-        fn encrypt(&self, data: &[u8]) -> Vec<u8> {
-            match self.method {
-                Method::Identity => data.to_vec(),
-                Method::Rc4 => rc4(&self.key, data),
-                Method::AesV2 | Method::AesV3 => {
-                    let mut hasher = Sha256::new();
-                    hasher.update(&self.key);
-                    hasher.update(self.reference.0.to_le_bytes());
-                    hasher.update(self.reference.1.to_le_bytes());
-                    hasher.update(data);
-                    let mut iv = [0; 16];
-                    iv.copy_from_slice(&hasher.finalize()[..16]);
-                    if self.method == Method::AesV2 {
-                        cbc_encrypt::<Aes128>(&self.key, &iv, data)
-                    } else {
-                        cbc_encrypt::<Aes256>(&self.key, &iv, data)
-                    }
-                }
-            }
-        }
-    }
-
     #[test]
     fn rc4_matches_a_known_answer() {
         // RFC 6229 is for longer keys; this is the classic "Key"/"Plaintext" vector.
@@ -638,6 +649,8 @@ mod tests {
                 let encrypted = cipher.encrypt(&data);
                 assert_eq!(encrypted.len(), 16 + (len / 16 + 1) * 16);
                 assert_eq!(cipher.decrypt(&encrypted).unwrap(), data);
+                // The same data in the same object encrypts the same way.
+                assert_eq!(cipher.encrypt(&data), encrypted);
             }
             let encrypted = cipher.encrypt(b"abc");
             assert!(cipher.decrypt(&encrypted[..20]).is_err());
