@@ -31,7 +31,7 @@
 //! # }
 //! ```
 
-use std::{fmt, io::SeekFrom, ops::Deref};
+use std::{fmt, io::SeekFrom, ops::Deref, sync::Arc};
 
 use ::tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 
@@ -39,7 +39,7 @@ use crate::{
     execute::Action,
     plan::WritePlan,
     task::{Progress, Task},
-    HandlerRegistry, Item, Result, Sink, Structure, Updates,
+    ByteRange, HandlerRegistry, Item, Result, Sink, Structure, Updates,
 };
 
 /// A parsed asset holding an asynchronous source.
@@ -66,19 +66,33 @@ use crate::{
 /// # }
 /// ```
 pub struct Asset<S> {
-    structure: Structure,
+    structure: Arc<Structure>,
     source: S,
 }
 
 impl<S> Asset<S> {
-    /// Pair a structure with the source it describes without reparsing.
-    pub fn from_parts(structure: Structure, source: S) -> Self {
-        Self { structure, source }
+    /// Pair a structure, owned or [shared](Arc), with the source it describes
+    /// without reparsing.
+    pub fn from_parts(structure: impl Into<Arc<Structure>>, source: S) -> Self {
+        Self {
+            structure: structure.into(),
+            source,
+        }
     }
 
     /// The parsed structure.
     pub fn structure(&self) -> &Structure {
         &self.structure
+    }
+
+    /// The structure, to share; see [`crate::Asset::shared_structure`].
+    pub fn shared_structure(&self) -> &Arc<Structure> {
+        &self.structure
+    }
+
+    /// The same structure with another source; see [`crate::Asset::rebind`].
+    pub fn rebind<T>(&self, source: T) -> Asset<T> {
+        Asset::from_parts(Arc::clone(&self.structure), source)
     }
 
     /// Mutable access to the source for custom operations.
@@ -92,8 +106,14 @@ impl<S> Asset<S> {
         (&self.structure, &mut self.source)
     }
 
-    /// Recover the structure and source.
+    /// Recover the structure and source. The structure is cloned if another
+    /// asset shares it; see [`into_shared_parts`](Self::into_shared_parts).
     pub fn into_parts(self) -> (Structure, S) {
+        (Arc::unwrap_or_clone(self.structure), self.source)
+    }
+
+    /// Recover the shared structure and source.
+    pub fn into_shared_parts(self) -> (Arc<Structure>, S) {
         (self.structure, self.source)
     }
 
@@ -146,6 +166,24 @@ impl<S: AsyncRead + AsyncSeek + Unpin> Asset<S> {
         c2pa_store(structure, source).await
     }
 
+    /// Read the XMP packet; see [`xmp`].
+    pub async fn xmp(&mut self) -> Result<Option<Vec<u8>>> {
+        let (structure, source) = self.split_mut();
+        xmp(structure, source).await
+    }
+
+    /// Read a range; see [`read_range`].
+    pub async fn read_range(&mut self, range: ByteRange) -> Result<Vec<u8>> {
+        let (structure, source) = self.split_mut();
+        read_range(structure, source, range).await
+    }
+
+    /// Deliver every byte to `sink`; see [`read`].
+    pub async fn read<K: Sink + Send + ?Sized>(&mut self, sink: &mut K) -> Result<()> {
+        let (structure, source) = self.split_mut();
+        read(structure, source, sink).await
+    }
+
     /// Build the write plan; see [`write_plan`].
     pub async fn write_plan<'a>(&mut self, updates: &'a Updates) -> Result<WritePlan<'a>> {
         let (structure, source) = self.split_mut();
@@ -178,7 +216,7 @@ impl<S: AsyncRead + AsyncSeek + Unpin> Asset<S> {
 
 impl<S> From<crate::Asset<S>> for Asset<S> {
     fn from(inner: crate::Asset<S>) -> Self {
-        let (structure, source) = inner.into_parts();
+        let (structure, source) = inner.into_shared_parts();
         Self::from_parts(structure, source)
     }
 }
@@ -295,6 +333,51 @@ where
     run(
         Task::new(structure.total_size(), |mut io| async move {
             structure.c2pa_store_async(&mut io).await
+        }),
+        src,
+    )
+    .await
+}
+
+/// Read the XMP packet, reassembled if the container splits it; see
+/// [`Structure::xmp`].
+pub async fn xmp<R>(structure: &Structure, src: &mut R) -> Result<Option<Vec<u8>>>
+where
+    R: AsyncRead + AsyncSeek + Unpin + ?Sized,
+{
+    run(
+        Task::new(structure.total_size(), |mut io| async move {
+            structure.xmp_async(&mut io).await
+        }),
+        src,
+    )
+    .await
+}
+
+/// Read a range of the source; see [`Structure::read_range`].
+pub async fn read_range<R>(structure: &Structure, src: &mut R, range: ByteRange) -> Result<Vec<u8>>
+where
+    R: AsyncRead + AsyncSeek + Unpin + ?Sized,
+{
+    run(
+        Task::new(structure.total_size(), |mut io| async move {
+            structure.read_range_async(&mut io, range).await
+        }),
+        src,
+    )
+    .await
+}
+
+/// Deliver every byte of the source to `sink`, in file order; see
+/// [`Structure::read`]. The sink runs synchronously on the calling task.
+pub async fn read<R, K>(structure: &Structure, src: &mut R, sink: &mut K) -> Result<()>
+where
+    R: AsyncRead + AsyncSeek + Unpin + ?Sized,
+    K: Sink + Send + ?Sized,
+{
+    run(
+        Task::new(structure.total_size(), |mut io| async move {
+            structure.read_async(&mut io, sink).await
         }),
         src,
     )

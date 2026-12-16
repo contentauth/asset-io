@@ -302,17 +302,33 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
             .into_structure())
     }
 
-    /// The asset's XMP packet, or `None` if it has none. Called through
-    /// [`Structure::xmp`](crate::Structure::xmp).
+    /// The asset's XMP packet, or `None` if it has none, reading the source through
+    /// `io`. Called through [`Structure::xmp_async`](crate::Structure::xmp_async),
+    /// and by the default [`read_xmp`](Self::read_xmp).
     ///
     /// The default reads the single XMP item, decoded. Containers that split XMP over
     /// several elements and must reassemble it (JPEG extended XMP) override this.
+    fn read_xmp_async<'f>(
+        &'f self,
+        structure: &'f Structure,
+        io: &'f mut Io,
+    ) -> BoxFuture<'f, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            match structure.item(ItemKind::Xmp)? {
+                Some(e) => structure.read_content_async(io, e).await.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// [`read_xmp_async`](Self::read_xmp_async) with blocking reads from `src`.
+    /// Called through [`Structure::xmp`](crate::Structure::xmp). This runs that
+    /// method; there is no need to implement it. A handler that overrides only this
+    /// one gives a different answer to [`Structure::xmp_async`](crate::Structure::xmp_async).
     fn read_xmp(&self, structure: &Structure, src: &mut dyn ReadSeek) -> Result<Option<Vec<u8>>> {
-        let mut src = src;
-        match structure.item(ItemKind::Xmp)? {
-            Some(e) => structure.read_content(&mut src, e).map(Some),
-            None => Ok(None),
-        }
+        block_on(structure.total_size(), src, |mut io| async move {
+            self.read_xmp_async(structure, &mut io).await
+        })
     }
 
     /// The container's own encoding of one metadata item: the bytes

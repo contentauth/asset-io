@@ -17,7 +17,7 @@ use std::{
     fmt,
     io::{Read, Seek, Write},
     ops::Deref,
-    sync::{Mutex, MutexGuard, PoisonError, TryLockError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError},
 };
 
 use crate::{
@@ -87,21 +87,24 @@ use crate::{
 /// number of threads can drive tasks on a shared asset at once, each reading
 /// from its own source.
 ///
+/// The structure is shared: [`rebind`](Self::rebind) pairs it with another
+/// source holding the same bytes, without parsing or copying it.
+///
 /// With the `tokio` feature, `asset_io::tokio::Asset` holds an async source.
 /// [`Structure`]'s `*_async` methods compose custom sans-I/O computations.
 pub struct Asset<S = ()> {
-    structure: Structure,
+    structure: Arc<Structure>,
     source: Mutex<S>,
 }
 
 impl<S> Asset<S> {
-    /// An asset from a structure and the stream it describes: one parsed
-    /// elsewhere, or the structure a write returned paired with its output, so
-    /// the output can be read or [patched](Self::patch_exact) without parsing it
-    /// again.
-    pub fn from_parts(structure: Structure, source: S) -> Self {
+    /// An asset from a structure, owned or [shared](Arc), and the stream it
+    /// describes: one parsed elsewhere, or the structure a write returned paired
+    /// with its output, so the output can be read or
+    /// [patched](Self::patch_exact) without parsing it again.
+    pub fn from_parts(structure: impl Into<Arc<Structure>>, source: S) -> Self {
         Self {
-            structure,
+            structure: structure.into(),
             source: Mutex::new(source),
         }
     }
@@ -109,6 +112,19 @@ impl<S> Asset<S> {
     /// The structure.
     pub fn structure(&self) -> &Structure {
         &self.structure
+    }
+
+    /// The structure, to share with other assets or with an
+    /// [`Operation`](crate::operation::Operation).
+    pub fn shared_structure(&self) -> &Arc<Structure> {
+        &self.structure
+    }
+
+    /// The same structure with another source, which must hold the bytes it
+    /// describes: a copy of this asset, or a stream that was set aside while this
+    /// one was in use. Neither is parsed and the structure is not copied.
+    pub fn rebind<T>(&self, source: T) -> Asset<T> {
+        Asset::from_parts(Arc::clone(&self.structure), source)
     }
 
     /// The source, for reads this type does not provide, such as an
@@ -129,8 +145,15 @@ impl<S> Asset<S> {
         (&self.structure, source)
     }
 
-    /// The structure and the source.
+    /// The structure and the source. The structure is cloned if another asset
+    /// shares it; see [`into_shared_parts`](Self::into_shared_parts).
     pub fn into_parts(self) -> (Structure, S) {
+        let (structure, source) = self.into_shared_parts();
+        (Arc::unwrap_or_clone(structure), source)
+    }
+
+    /// The shared structure and the source.
+    pub fn into_shared_parts(self) -> (Arc<Structure>, S) {
         let source = self
             .source
             .into_inner()
@@ -170,6 +193,34 @@ impl<S> Asset<S> {
         let structure = &self.structure;
         Task::new(structure.total_size(), move |mut io| async move {
             structure.c2pa_store_async(&mut io).await
+        })
+    }
+
+    /// Read the XMP packet without accessing the held source; see
+    /// [`read_item_task`](Self::read_item_task) and [`Structure::xmp`].
+    pub fn xmp_task(&self) -> Task<'_, Option<Vec<u8>>> {
+        let structure = &*self.structure;
+        Task::new(structure.total_size(), move |mut io| async move {
+            structure.xmp_async(&mut io).await
+        })
+    }
+
+    /// Read a range without accessing the held source; see
+    /// [`read_item_task`](Self::read_item_task) and [`Structure::read_range`].
+    pub fn read_range_task(&self, range: ByteRange) -> Task<'_, Vec<u8>> {
+        let structure = &*self.structure;
+        Task::new(structure.total_size(), move |mut io| async move {
+            structure.read_range_async(&mut io, range).await
+        })
+    }
+
+    /// Deliver every byte of the asset to `sink` without accessing the held
+    /// source; see [`read_item_task`](Self::read_item_task) and
+    /// [`Structure::read`]. Each chunk borrows the bytes the caller supplied.
+    pub fn read_task<'a, K: Sink + Send + ?Sized>(&'a self, sink: &'a mut K) -> Task<'a, ()> {
+        let structure = &*self.structure;
+        Task::new(structure.total_size(), move |mut io| async move {
+            structure.read_async(&mut io, sink).await
         })
     }
 

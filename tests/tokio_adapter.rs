@@ -225,6 +225,26 @@ async fn spawned_adapters_match_blocking_reads_writes_and_sink_bytes() {
                 asset::c2pa_store(&parsed, &mut output).await.unwrap(),
                 Some(c2pa_store(&[]))
             );
+            assert_eq!(
+                asset::xmp(&parsed, &mut output).await.unwrap(),
+                parsed.xmp(&mut Cursor::new(output.get_ref())).unwrap()
+            );
+            let range = item.extents().next().unwrap().range();
+            assert_eq!(
+                asset::read_range(&parsed, &mut output, range)
+                    .await
+                    .unwrap(),
+                parsed
+                    .read_range(&mut Cursor::new(output.get_ref()), range)
+                    .unwrap()
+            );
+            let mut read = Vec::new();
+            let mut sink = |chunk: Chunk<'_>| {
+                read.extend_from_slice(chunk.data);
+                Ok(())
+            };
+            asset::read(&parsed, &mut output, &mut sink).await.unwrap();
+            assert_eq!(read, *output.get_ref(), "{format}: read");
             let bytes = asset::run(
                 Task::new(parsed.total_size(), |mut io| async move {
                     let item = parsed.c2pa_item()?.unwrap();

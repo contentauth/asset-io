@@ -184,6 +184,84 @@ fn reads_match_the_structure_api_and_geometry_is_available_directly() {
     );
 }
 
+/// The task forms of the reads give what the blocking reads do, including JPEG
+/// extended XMP, which is reassembled from several segments.
+#[test]
+fn xmp_range_and_whole_asset_tasks_match_the_blocking_reads() {
+    let xmp = format!(
+        r#"<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/">{}</x:xmpmeta><?xpacket end="w"?>"#,
+        "a".repeat(100_000)
+    )
+    .into_bytes();
+    for (format, input) in [("jpg", JPEG), ("png", PNG), ("svg", SVG)] {
+        let mut bytes = Vec::new();
+        Asset::open(Cursor::new(input), Some(format))
+            .unwrap()
+            .write(
+                &mut bytes,
+                &Updates::new()
+                    .set_xmp(xmp.clone())
+                    .set_c2pa(c2pa_store(&[&[7; 64]])),
+                &mut NullSink,
+            )
+            .unwrap();
+        let asset = Asset::open(Cursor::new(&bytes), Some(format)).unwrap();
+        let item = asset.require_item(ItemKind::Xmp).unwrap();
+        if format == "jpg" {
+            assert!(item.extent_count() > 1, "extended XMP");
+        }
+
+        assert_eq!(
+            drive(asset.xmp_task(), &bytes).unwrap(),
+            asset.xmp().unwrap(),
+            "{format}"
+        );
+        let range = item.extents().next().unwrap().range();
+        assert_eq!(
+            drive(asset.read_range_task(range), &bytes).unwrap(),
+            asset.read_range(range).unwrap(),
+            "{format}"
+        );
+        let mut seen = Vec::new();
+        drive(
+            asset.read_task(&mut |chunk: Chunk<'_>| {
+                assert_eq!(chunk.offset as usize, seen.len());
+                seen.extend_from_slice(chunk.data);
+                Ok(())
+            }),
+            &bytes,
+        )
+        .unwrap();
+        assert_eq!(seen, bytes, "{format}");
+    }
+}
+
+#[test]
+fn a_rebound_asset_shares_its_structure_and_reads_the_new_source() {
+    let store = c2pa_store(&[&[7; 64]]);
+    let mut bytes = Vec::new();
+    Asset::open(Cursor::new(JPEG), None)
+        .unwrap()
+        .write(
+            &mut bytes,
+            &Updates::new().set_c2pa(store.clone()),
+            &mut NullSink,
+        )
+        .unwrap();
+    let asset = Asset::open(Cursor::new(&bytes), None).unwrap();
+
+    let copy = asset.rebind(Cursor::new(bytes.clone()));
+    assert!(Arc::ptr_eq(
+        asset.shared_structure(),
+        copy.shared_structure()
+    ));
+    assert_eq!(copy.c2pa_store().unwrap(), Some(store));
+    // Still shared, so the owned structure is a copy.
+    let (structure, _) = copy.into_parts();
+    assert_eq!(structure.segments(), asset.segments());
+    assert_eq!(structure.items().count(), asset.items().count());
+}
+
 /// The C2PA embedding flow: write a placeholder store, find it in the output's
 /// structure without parsing the output again, and fill it in place.
 #[test]

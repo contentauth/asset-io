@@ -316,12 +316,17 @@ impl ContainerHandler for BmffHandler {
         Ok(out)
     }
 
-    fn read_xmp(&self, structure: &Structure, src: &mut dyn ReadSeek) -> Result<Option<Vec<u8>>> {
-        let mut src = src;
-        match xmp_item(structure)? {
-            Some(e) => structure.read_content(&mut src, e).map(Some),
-            None => Ok(None),
-        }
+    fn read_xmp_async<'f>(
+        &'f self,
+        structure: &'f Structure,
+        io: &'f mut Io,
+    ) -> BoxFuture<'f, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            match xmp_item(structure)? {
+                Some(e) => structure.read_content_async(io, e).await.map(Some),
+                None => Ok(None),
+            }
+        })
     }
 
     fn walk(
