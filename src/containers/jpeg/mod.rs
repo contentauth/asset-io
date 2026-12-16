@@ -59,17 +59,14 @@
 //!
 //! Not yet ported: EXIF thumbnail location.
 
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    io::{Read, Seek},
-    sync::Arc,
-};
+#[cfg(test)]
+use std::io::{Read, Seek};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use crate::{
     container_api::{
         BoxFuture, ContainerHandler, Existing, FormatSpec, Io, ItemInfo, MetadataSlot, PlanBuilder,
-        ReadSeek, StructureBuilder, WritePlan, MAX_SEGMENTS,
+        StructureBuilder, WritePlan, MAX_SEGMENTS,
     },
     ByteRange, Encoding, Error, Extent, ItemKind, Name, Result, Role, Segment, SegmentId,
     SegmentKind, Structure, Updates,
@@ -239,12 +236,12 @@ impl ContainerHandler for JpegHandler {
         compose(kind, data)
     }
 
-    fn read_xmp(
-        &self,
-        structure: &Structure,
-        mut src: &mut dyn ReadSeek,
-    ) -> Result<Option<Vec<u8>>> {
-        read_xmp(structure, &mut src)
+    fn read_xmp_async<'f>(
+        &'f self,
+        structure: &'f Structure,
+        io: &'f mut Io,
+    ) -> BoxFuture<'f, Result<Option<Vec<u8>>>> {
+        Box::pin(read_xmp(structure, io))
     }
 }
 
@@ -1321,12 +1318,12 @@ fn read_jumbf<R: Read + Seek>(s: &Structure, src: &mut R) -> Result<Option<Vec<u
 
 /// The XMP packet, or `None`. With extended XMP, the reassembled extended
 /// packet is returned (the standard packet only carries a pointer to it).
-fn read_xmp<R: Read + Seek>(s: &Structure, src: &mut R) -> Result<Option<Vec<u8>>> {
+async fn read_xmp(s: &Structure, io: &mut Io) -> Result<Option<Vec<u8>>> {
     let Some(e) = s.item(ItemKind::Xmp)? else {
         return Ok(None);
     };
     if e.extent_count() == 1 {
-        return s.read_item(src, e).map(Some);
+        return s.read_item_async(io, e).await.map(Some);
     }
 
     let parts: Vec<&Extent> = e.extents().collect();
@@ -1343,7 +1340,9 @@ fn read_xmp<R: Read + Seek>(s: &Structure, src: &mut R) -> Result<Option<Vec<u8>
                 "extended XMP header too short",
             ));
         }
-        let tail = s.read_range(src, header.sub(header.len() - 40, 40)?)?;
+        let tail = s
+            .read_range_async(io, header.sub(header.len() - 40, 40)?)
+            .await?;
         let mut g = [0u8; 32];
         g.copy_from_slice(&tail[..32]);
         let t = u32::from_be_bytes([tail[32], tail[33], tail[34], tail[35]]);
@@ -1382,7 +1381,7 @@ fn read_xmp<R: Read + Seek>(s: &Structure, src: &mut R) -> Result<Option<Vec<u8>
                 "extended XMP chunk outside declared length",
             ));
         }
-        let data = s.read_range(src, range)?;
+        let data = s.read_range_async(io, range).await?;
         out[off as usize..end as usize].copy_from_slice(&data);
     }
     Ok(Some(out))
@@ -2197,10 +2196,7 @@ mod tests {
         let small = b"<x:xmpmeta/>".to_vec();
         let (out, _) = rewrite(handler(), &j, &Updates::new().set_xmp(small.clone())).unwrap();
         let re = parse(&mut Cursor::new(out.clone())).unwrap();
-        assert_eq!(
-            read_xmp(&re, &mut Cursor::new(out)).unwrap().unwrap(),
-            small
-        );
+        assert_eq!(re.xmp(&mut Cursor::new(out)).unwrap().unwrap(), small);
 
         let big = vec![b'x'; 70_000];
         let (out, dest) = rewrite(handler(), &j, &Updates::new().set_xmp(big.clone())).unwrap();
@@ -2208,12 +2204,7 @@ mod tests {
         let e = re.require_item(ItemKind::Xmp).unwrap();
         assert_eq!(e.extent_count(), 3); // stub + two extended chunks
         assert_eq!(dest.require_item(ItemKind::Xmp).unwrap().extent_count(), 3);
-        assert_eq!(
-            read_xmp(&re, &mut Cursor::new(out.clone()))
-                .unwrap()
-                .unwrap(),
-            big
-        );
+        assert_eq!(re.xmp(&mut Cursor::new(out.clone())).unwrap().unwrap(), big);
 
         // Keeping extended XMP copies it unchanged.
         let (kept, _) = rewrite(handler(), &out, &Updates::new()).unwrap();
@@ -2235,7 +2226,7 @@ mod tests {
             out[at..at + 4].copy_from_slice(&(90u32 * 1024 * 1024).to_be_bytes());
         }
         let re = parse(&mut Cursor::new(out.clone())).unwrap();
-        assert!(read_xmp(&re, &mut Cursor::new(out)).is_err());
+        assert!(re.xmp(&mut Cursor::new(out)).is_err());
     }
 
     /// Image 2 of an MPF file: a complete small JPEG.

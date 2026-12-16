@@ -152,7 +152,7 @@ impl<T: std::any::Any + std::fmt::Debug + Send + Sync> Attached for T {
 /// A `Structure` holds geometry, and whatever opaque state its container attached
 /// to it (see [`attachment`](crate::container_api::attachment)). It is `Send + Sync` and can be
 /// shared across threads for parallel reads.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Structure {
     handler: Arc<dyn ContainerHandler>,
     media_type: Cow<'static, str>,
@@ -644,6 +644,18 @@ impl Structure {
         self.handler.read_xmp(self, src)
     }
 
+    /// [`xmp`](Self::xmp), reading through `io`.
+    pub async fn xmp_async(&self, io: &mut Io) -> Result<Option<Vec<u8>>> {
+        self.handler.read_xmp_async(self, io).await
+    }
+
+    /// [`read_range`](Self::read_range), reading through `io`.
+    pub async fn read_range_async(&self, io: &mut Io, range: ByteRange) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_in(io, range, &mut out).await?;
+        Ok(out)
+    }
+
     /// The C2PA manifest store item, or `None` if the asset has none. Several
     /// stores are [`Error::Ambiguous`].
     ///
@@ -1019,6 +1031,33 @@ impl Structure {
                     role: r.role,
                     offset,
                     data: &buf[..n],
+                })?;
+                offset += n as u64;
+                remaining -= n as u64;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`read`](Self::read), reading through `io`. Each chunk borrows the bytes
+    /// `io` holds, so nothing is copied on their way to the sink.
+    pub async fn read_async<K: Sink + ?Sized>(&self, io: &mut Io, sink: &mut K) -> Result<()> {
+        sink.begin(self)?;
+        for r in self.regions() {
+            if !sink.wants(self.segment(r.segment)?, r.role) {
+                continue;
+            }
+            self.check_readable(r.range)?;
+            let mut offset = r.range.offset();
+            let mut remaining = r.range.len();
+            while remaining > 0 {
+                let n = remaining.min(DEFAULT_CHUNK_SIZE as u64) as usize;
+                let data = io.fetch_with(offset, n, n).await?;
+                sink.chunk(Chunk {
+                    segment: r.segment,
+                    role: r.role,
+                    offset,
+                    data: &data[..n],
                 })?;
                 offset += n as u64;
                 remaining -= n as u64;
