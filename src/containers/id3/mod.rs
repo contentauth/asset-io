@@ -33,9 +33,16 @@
 //!
 //! # Policy
 //!
-//! - ID3v2.3 and v2.4 tags are read and written. A tag of another version, or
-//!   with unsynchronisation, an extended header or unknown flags, is carried
-//!   through as opaque bytes with no items and cannot take new metadata.
+//! - ID3v2.3 and v2.4 tags are read and written. A tag with unsynchronisation or
+//!   an extended header, or of v2.2, is carried through as opaque bytes with no
+//!   items. A write that changes the C2PA store or XMP of a v2.3 or v2.4 one
+//!   normalizes it: the tag is decoded (unsynchronisation undone, a v2.4 frame's
+//!   unsynchronisation bit cleared, the extended header dropped) and rewritten
+//!   as a plain tag of the same version, with every frame's data kept, and an
+//!   existing C2PA or XMP frame in it is replaced or removed. A write that
+//!   changes nothing copies the tag as it is. A v2.2 tag, or one with unknown
+//!   flags (other than the experimental bit), is never rewritten, and a write
+//!   that adds metadata to it fails with [`Error::UnsupportedFeature`].
 //! - A `GEOB` or `PRIV` frame that is compressed, encrypted, grouped,
 //!   unsynchronised or carries a data length indicator is an ordinary frame.
 //! - The `GEOB` text encoding may be any ID3 encoding. The MIME type must be
@@ -50,12 +57,12 @@
 //! - A frame that is malformed or runs past the tag ends the frames; the rest
 //!   of the tag is carried through unparsed.
 
-use std::sync::Arc;
+use std::{borrow::Cow, sync::Arc};
 
 use crate::{
     container_api::{
-        BoxFuture, ContainerHandler, Existing, FormatSpec, Io, ItemInfo, MetadataSlot, PlanBuilder,
-        StructureBuilder, WritePlan,
+        BoxFuture, ContainerHandler, Existing, FormatSpec, Io, ItemInfo, MetadataSlot,
+        MetadataUpdate, PlanBuilder, StructureBuilder, WritePlan,
     },
     ByteRange, Error, Item, ItemKind, Name, Result, SegmentId, SegmentKind, Structure, Updates,
 };
@@ -136,11 +143,20 @@ impl ContainerHandler for Id3Handler {
     ) -> BoxFuture<'f, Result<WritePlan<'a>>> {
         Box::pin(async move {
             // The tag's version and flags carry over to the rewritten header.
+            let first = src.segments().first().map(|s| s.name());
             let mut head = [0u8; 10];
-            if src.segments().first().is_some_and(|s| s.name() == HEADER) {
+            if first == Some(HEADER) || first == Some(OPAQUE) {
                 io.read_at(0, &mut head).await?;
             }
-            plan(src, head, updates)
+            let mut decoded = None;
+            if first == Some(OPAQUE) && touches(updates) {
+                let tag = Tag::parse(&head)?;
+                if tag.normalizable() {
+                    let body = io.read_vec(HEADER_LEN, tag.size as usize).await?;
+                    decoded = Some(decode(&tag, &body)?);
+                }
+            }
+            plan(src, head, decoded, updates)
         })
     }
 
@@ -207,6 +223,13 @@ impl Tag {
         matches!(self.major, 3 | 4)
             && self.flags & !0x30 == 0
             && (self.major == 4 || self.flags & 0x10 == 0)
+    }
+
+    /// An opaque tag whose frames can be decoded and rewritten: v2.3 or v2.4 with
+    /// no flags but unsynchronisation, an extended header, the experimental bit
+    /// and, in v2.4, a footer.
+    fn normalizable(&self) -> bool {
+        matches!(self.major, 3 | 4) && self.flags & !if self.major == 4 { 0xf0 } else { 0xe0 } == 0
     }
 
     fn footer(&self) -> u64 {
@@ -313,6 +336,102 @@ fn item_info(ty: [u8; 4]) -> ItemInfo {
     } else {
         ItemInfo::xmp()
     }
+}
+
+/// Replaces each `FF 00` with `FF`.
+fn undo_unsync(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut i = 0;
+    while i < data.len() {
+        out.push(data[i]);
+        if data[i] == 0xff && data.get(i + 1) == Some(&0) {
+            i += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// A frame of an opaque tag, as it is written to a normalized one.
+struct Frame {
+    id: [u8; 4],
+    flags: [u8; 2],
+    body: Vec<u8>,
+}
+
+/// The frames of an opaque tag with unsynchronisation undone and the extended
+/// header dropped, and the rest of the tag body (padding, or what could not be
+/// parsed as frames).
+struct Decoded {
+    frames: Vec<Frame>,
+    tail: Vec<u8>,
+}
+
+/// Whether `updates` could change the tag.
+fn touches(updates: &Updates) -> bool {
+    [updates.xmp(), updates.c2pa()]
+        .iter()
+        .any(|u| !matches!(u, MetadataUpdate::Keep))
+}
+
+/// The body of a [`normalizable`](Tag::normalizable) tag, without its header.
+///
+/// In v2.3 the whole body is unsynchronised and frame sizes count the bytes
+/// after that is undone. In v2.4 a frame is unsynchronised, if the tag says all
+/// are or the frame says it is, and its size counts the bytes before that is
+/// undone.
+fn decode(tag: &Tag, raw: &[u8]) -> Result<Decoded> {
+    let unsync = tag.flags & 0x80 != 0;
+    let undone;
+    let mut body = if tag.major == 3 && unsync {
+        undone = undo_unsync(raw);
+        &undone[..]
+    } else {
+        raw
+    };
+    if tag.flags & 0x40 != 0 {
+        let bad = || Error::InvalidFormat("ID3 extended header".into());
+        let size = body.first_chunk::<4>().ok_or_else(bad)?;
+        let skip = if tag.major == 4 {
+            synchsafe(size).ok_or_else(bad)? as usize
+        } else {
+            u32::from_be_bytes(*size) as usize + 4
+        };
+        body = body.get(skip.max(6)..).ok_or_else(bad)?;
+    }
+
+    let mut frames = Vec::new();
+    let mut pos = 0;
+    while let Some(fh) = body
+        .get(pos..pos + 10)
+        .and_then(|h| <&[u8; 10]>::try_from(h).ok())
+    {
+        let Some(size) = frame_size(tag.major, fh) else {
+            break;
+        };
+        let Some(data) = usize::try_from(size)
+            .ok()
+            .and_then(|n| body.get(pos + 10..(pos + 10).checked_add(n)?))
+        else {
+            break;
+        };
+        let mut flags = [fh[8], fh[9]];
+        let mut body = data.to_vec();
+        if tag.major == 4 && (unsync || flags[1] & 0x02 != 0) {
+            body = undo_unsync(data);
+            flags[1] &= !0x02;
+        }
+        frames.push(Frame {
+            id: [fh[0], fh[1], fh[2], fh[3]],
+            flags,
+            body,
+        });
+        pos += 10 + data.len();
+    }
+    Ok(Decoded {
+        frames,
+        tail: body[pos..].to_vec(),
+    })
 }
 
 // ── Parsing ──────────────────────────────────────────────────────────────────
@@ -433,20 +552,35 @@ async fn parse_with(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Result<St
 /// One piece of the output tag body.
 enum Op<'a> {
     Copy(SegmentId),
+    /// A run of frames that are not items.
+    Raw(Vec<u8>),
     New {
         ty: [u8; 4],
-        prefix: &'static [u8],
-        data: &'a [u8],
+        /// The first frame flag byte.
+        status: u8,
+        prefix: Cow<'a, [u8]>,
+        data: Cow<'a, [u8]>,
     },
 }
 
 fn new_frame<'a>(kind: ItemKind, data: &'a [u8]) -> Result<Op<'a>> {
     let (ty, prefix) = frame_type(kind).ok_or(Error::UnsupportedItem(kind))?;
-    Ok(Op::New { ty, prefix, data })
+    Ok(Op::New {
+        ty,
+        status: 0,
+        prefix: Cow::Borrowed(prefix),
+        data: Cow::Borrowed(data),
+    })
 }
 
-/// `head` is the source tag's header, when it has a readable one.
-fn plan<'a>(src: &Structure, head: [u8; 10], updates: &'a Updates) -> Result<WritePlan<'a>> {
+/// `head` is the source tag's header, if it has one. `decoded` is the tag's
+/// frames, if it is opaque and can be rewritten.
+fn plan<'a>(
+    src: &Structure,
+    head: [u8; 10],
+    decoded: Option<Decoded>,
+    updates: &'a Updates,
+) -> Result<WritePlan<'a>> {
     let first = src.segments().first().map(|s| s.name());
     let opaque = first == Some(OPAQUE);
     let tagged = first == Some(HEADER);
@@ -454,7 +588,56 @@ fn plan<'a>(src: &Structure, head: [u8; 10], updates: &'a Updates) -> Result<Wri
     let mut xmp = MetadataSlot::new(updates.xmp());
     let mut jumbf = MetadataSlot::new(updates.c2pa());
     let (mut body, mut padding, mut media, mut changed) = (Vec::new(), None, None, false);
-    if tagged {
+    let mut tail = Vec::new();
+    let rewritable = decoded.is_some();
+    if let Some(d) = decoded {
+        media = src
+            .segments()
+            .last()
+            .zip(SegmentId::from_index(src.segments().len() - 1).ok())
+            .and_then(|(s, id)| (s.kind() == SegmentKind::MediaData).then_some(id));
+        for f in d.frames {
+            let size = f.body.len();
+            let found = (f.id == GEOB || f.id == PRIV)
+                .then_some(())
+                .filter(|_| size > 0 && plain(head[3], f.flags[1]))
+                .and_then(|_| classify(f.id, &f.body[..size.min(PEEK)]))
+                .filter(|&(_, p)| p < size);
+            let Some((kind, prefix)) = found else {
+                let mut raw = frame_header(head[3], f.id, size as u32).to_vec();
+                raw[8..].copy_from_slice(&f.flags);
+                raw.extend_from_slice(&f.body);
+                match body.last_mut() {
+                    Some(Op::Raw(run)) => run.extend_from_slice(&raw),
+                    _ => body.push(Op::Raw(raw)),
+                }
+                continue;
+            };
+            let slot = if kind == ItemKind::Xmp {
+                &mut xmp
+            } else {
+                &mut jumbf
+            };
+            match slot.existing() {
+                Existing::Keep => {
+                    let mut data = f.body;
+                    let prefix = data.drain(..prefix).collect::<Vec<_>>();
+                    body.push(Op::New {
+                        ty: f.id,
+                        status: f.flags[0],
+                        prefix: Cow::Owned(prefix),
+                        data: Cow::Owned(data),
+                    });
+                }
+                Existing::Replace(d) => {
+                    changed = true;
+                    body.push(new_frame(kind, d)?);
+                }
+                _ => changed = true,
+            }
+        }
+        tail = d.tail;
+    } else if tagged {
         for (i, seg) in src.segments().iter().enumerate() {
             let id = SegmentId::from_index(i)?;
             let name = seg.name();
@@ -494,9 +677,9 @@ fn plan<'a>(src: &Structure, head: [u8; 10], updates: &'a Updates) -> Result<Wri
         (ItemKind::C2pa, jumbf.pending()),
     ] {
         if let Some(d) = add {
-            if opaque {
+            if opaque && !rewritable {
                 return Err(Error::UnsupportedFeature(
-                    "ID3 tag with unsynchronisation, an extended header or unknown flags",
+                    "ID3v2.2 tag or one with unknown flags",
                 ));
             }
             changed = true;
@@ -514,9 +697,11 @@ fn plan<'a>(src: &Structure, head: [u8; 10], updates: &'a Updates) -> Result<Wri
     }
 
     let mut len = padding.map_or(Ok(0), |p| src.segment(p).map(|s| s.range().len()))?;
+    len += tail.len() as u64;
     for op in &body {
         let n = match op {
             Op::Copy(id) => src.segment(*id)?.range().len(),
+            Op::Raw(raw) => raw.len() as u64,
             Op::New { prefix, data, .. } => 10 + prefix.len() as u64 + data.len() as u64,
         };
         len = len.saturating_add(n);
@@ -529,11 +714,15 @@ fn plan<'a>(src: &Structure, head: [u8; 10], updates: &'a Updates) -> Result<Wri
             limit: MAX_TAG,
         })?;
 
-    // The source's version and flags, without a footer, or a new v2.4 tag.
+    // The source's version and flags, without a footer (and without the
+    // unsynchronisation and extended header a decoded tag had), or a new v2.4 tag.
     let mut hdr = *b"ID3\x04\0\0\0\0\0\0";
     if tagged {
         hdr = head;
         hdr[5] &= !0x10;
+    } else if rewritable {
+        hdr = head;
+        hdr[5] &= 0x20;
     }
     hdr[6..10].copy_from_slice(&to_synchsafe(size));
     b.put_segment(
@@ -548,10 +737,19 @@ fn plan<'a>(src: &Structure, head: [u8; 10], updates: &'a Updates) -> Result<Wri
             Op::Copy(id) => {
                 b.copy_segment(id)?;
             }
-            Op::New { ty, prefix, data } => {
+            Op::Raw(raw) => {
+                b.put_segment(SegmentKind::Other, Name::None, &[][..], raw, &[][..])?;
+            }
+            Op::New {
+                ty,
+                status,
+                prefix,
+                data,
+            } => {
                 let mut header =
                     frame_header(hdr[3], ty, (prefix.len() + data.len()) as u32).to_vec();
-                header.extend_from_slice(prefix);
+                header[8] = status;
+                header.extend_from_slice(&prefix);
                 let id = b.put_segment(
                     SegmentKind::Metadata,
                     Name::FourCC(ty),
@@ -562,6 +760,9 @@ fn plan<'a>(src: &Structure, head: [u8; 10], updates: &'a Updates) -> Result<Wri
                 b.item(item_info(ty), &[id])?;
             }
         }
+    }
+    if !tail.is_empty() {
+        b.put_segment(SegmentKind::Other, PADDING, &[][..], tail, &[][..])?;
     }
     for id in [padding, media].into_iter().flatten() {
         b.copy_segment(id)?;

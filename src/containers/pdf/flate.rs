@@ -12,17 +12,32 @@
 // each license.
 
 //! Stream filters: Identity Crypt and the FlateDecode parameters a dictionary gives. The
-//! decoding itself is the core's (see [`TransferEncoding`]).
+//! decoding itself is the core's (see [`TransferEncoding`]), except for a stream with
+//! several Flate layers.
 
 use super::lexer::{invalid, Dictionary, Value};
-use crate::{transfer::undo_png_predictor, Error, Result, TransferEncoding};
+use crate::{
+    transfer::{inflate, undo_png_predictor, MAX_DECODED_LEN},
+    Error, Result, TransferEncoding,
+};
+
+/// The most Flate layers a stream may have.
+pub(super) const MAX_LAYERS: usize = 8;
+
+/// The prefix of the label of a stream with several Flate layers; the layer count
+/// follows it.
+const LAYERED: &str = "FlateDecode*";
 
 /// How a stream is encoded: Flate, then optionally a PNG predictor over rows of
 /// `columns` single-byte samples. Unfiltered and Identity Crypt streams have no `Decode`.
+///
+/// A stream may repeat the filter (`[/FlateDecode /FlateDecode]`), each layer
+/// decoded once. Such a stream has no predictor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Decode {
     pub(super) predictor: u8,
     pub(super) columns: u32,
+    pub(super) layers: u8,
 }
 
 impl Decode {
@@ -31,12 +46,19 @@ impl Decode {
         if dict.contains_key(b"F".as_slice()) {
             return Err(Error::UnsupportedFeature("PDF external streams"));
         }
-        let filter = match dict.remove(b"Filter".as_slice()) {
+        let filter = dict.remove(b"Filter".as_slice());
+        let parameters = dict.remove(b"DecodeParms".as_slice());
+        if let Some(Value::Array(filters)) = &filter {
+            if filters.len() > 1 {
+                return Self::layered(filters, parameters).map(Some);
+            }
+        }
+        let filter = match filter {
             Some(Value::Array(mut filters)) if filters.len() == 1 => filters.remove(0),
             Some(value) => value,
             None => Value::Null,
         };
-        let parameters = match dict.remove(b"DecodeParms".as_slice()) {
+        let parameters = match parameters {
             Some(Value::Array(mut parameters)) if parameters.len() == 1 => parameters.remove(0),
             Some(value) => value,
             None => Value::Null,
@@ -95,14 +117,83 @@ impl Decode {
         Ok(Some(Self {
             predictor: predictor as u8,
             columns: columns as u32,
+            layers: 1,
         }))
     }
 
-    /// The transfer encoding of an item stored this way.
+    /// A stream with several filters, which must all be Flate with no parameters.
+    fn layered(filters: &[Value], parameters: Option<Value>) -> Result<Self> {
+        if filters.len() > MAX_LAYERS {
+            return Err(Error::UnsupportedFeature("PDF stream filter layer limit"));
+        }
+        if !filters
+            .iter()
+            .all(|f| f.is_name(b"FlateDecode") || f.is_name(b"Fl"))
+        {
+            return Err(Error::UnsupportedFeature(
+                "PDF stream filter chain (only repeated FlateDecode is supported)",
+            ));
+        }
+        let plain = |value: &Value| match value {
+            Value::Null => true,
+            Value::Dictionary(dict) => dict.is_empty(),
+            _ => false,
+        };
+        let no_parameters = match &parameters {
+            None => true,
+            Some(Value::Array(all)) => all.len() <= filters.len() && all.iter().all(plain),
+            Some(value) => plain(value),
+        };
+        if !no_parameters {
+            return Err(Error::UnsupportedFeature(
+                "PDF DecodeParms on a stream with several filters",
+            ));
+        }
+        Ok(Self {
+            predictor: 1,
+            columns: 1,
+            layers: filters.len() as u8,
+        })
+    }
+
+    /// The transfer encoding of an item stored this way. A stream with several
+    /// layers is not one the core decodes: [`decode`](Self::decode) does.
     pub(super) fn transfer(self) -> TransferEncoding {
+        if self.layers > 1 {
+            return TransferEncoding::unknown(&format!("{LAYERED}{}", self.layers))
+                .unwrap_or(TransferEncoding::Identity);
+        }
         TransferEncoding::Zlib {
             png_predictor_columns: (self.predictor != 1).then_some(self.columns),
         }
+    }
+
+    /// The layer count of a transfer encoding made by [`transfer`](Self::transfer).
+    pub(super) fn layers_of(transfer: &TransferEncoding) -> Option<u8> {
+        transfer
+            .unknown_name()?
+            .strip_prefix(LAYERED)?
+            .parse()
+            .ok()
+            .filter(|n| (2..=MAX_LAYERS as u8).contains(n))
+    }
+
+    /// The content of `stored`, with every layer undone. Each layer is bounded by
+    /// [`MAX_DECODED_LEN`].
+    pub(super) fn decode(self, stored: Vec<u8>) -> Result<Vec<u8>> {
+        if self.layers <= 1 {
+            return self.transfer().decode(stored);
+        }
+        Self::inflate_layers(self.layers, stored)
+    }
+
+    /// `stored` with `layers` Flate layers undone.
+    pub(super) fn inflate_layers(layers: u8, stored: Vec<u8>) -> Result<Vec<u8>> {
+        let mut data = stored;
+        for _ in 0..layers {
+            data = inflate(&data, MAX_DECODED_LEN, None)?;
+        }
+        Ok(data)
     }
 
     /// Undo the PNG predictor of decoded data, if there is one.
@@ -123,6 +214,7 @@ mod tests {
         let d = Decode {
             predictor: 12,
             columns: 3,
+            layers: 1,
         };
         assert_eq!(
             d.transfer(),
@@ -134,6 +226,7 @@ mod tests {
         let plain = Decode {
             predictor: 1,
             columns: 1,
+            layers: 1,
         };
         assert_eq!(
             plain.transfer(),

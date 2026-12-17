@@ -132,10 +132,9 @@ fn a_sink_sees_the_output_with_superseded_data_as_ordinary_bytes() {
 }
 
 #[test]
-fn signed_certified_and_unsupported_attachment_trees_reject_before_output() {
+fn certified_and_unsupported_attachment_trees_reject_before_output() {
     for catalog in [
         b"<< /Type /Catalog /Perms << /DocMDP 2 0 R >> >>".as_slice(),
-        b"<< /Type /Catalog /AcroForm << /Fields [<< /FT /Sig /V << /Type /Sig >> >>] >> >>",
         b"<< /Type /Catalog /Names << /EmbeddedFiles << /Kids [2 0 R] >> >> >>",
         b"<< /Type /Catalog /Names << /EmbeddedFiles << /Names [(Content Credentials) 2 0 R] >> >> >>",
     ] {
@@ -568,7 +567,7 @@ fn unsigned_forms_and_empty_signature_fields_are_preserved() {
 }
 
 #[test]
-fn populated_signature_fields_including_inherited_types_block_edits_and_patches() {
+fn populated_signature_fields_including_inherited_types_are_edited_as_a_new_revision() {
     for compressed in [false, true] {
         for field in [
             b"<< /FT /Sig /V << /Type /Sig >> >>".as_slice(),
@@ -587,21 +586,19 @@ fn populated_signature_fields_including_inherited_types_block_edits_and_patches(
                 ],
                 compressed,
             );
-            let mut asset = Asset::from_source(Cursor::new(bytes)).unwrap();
-            let mut output = Cursor::new(b"unchanged".to_vec());
-            let error = asset
+            let mut asset = Asset::from_source(Cursor::new(&bytes)).unwrap();
+            let mut output = Cursor::new(Vec::new());
+            let predicted = asset
                 .write(&mut output, &Updates::new().set_c2pa(vec![0; 32]))
-                .unwrap_err();
-            assert!(
-                matches!(error, Error::UnsupportedFeature(reason) if reason.contains("populated signature")),
-                "{error}"
-            );
-            // There is no store to patch, and the document could not be edited anyway.
-            assert!(asset
-                .structure()
-                .update_segment(&mut output, ItemKind::C2pa, vec![0; 32])
-                .is_err());
-            assert_eq!(output.get_ref(), b"unchanged");
+                .unwrap();
+            // Everything a signature could cover is copied unchanged.
+            assert!(output.get_ref().starts_with(&bytes));
+            predicted
+                .update_segment(&mut output, ItemKind::C2pa, vec![1; 32])
+                .unwrap();
+            let mut reparsed = Asset::from_source(output).unwrap();
+            same_layout(&predicted, reparsed.structure());
+            assert_eq!(reparsed.jumbf().unwrap().unwrap(), vec![1; 32]);
         }
     }
 }
@@ -789,7 +786,7 @@ fn every_kind_of_document_conforms() {
     pdf.finish_stream("/Root 1 0 R", &[(1, 3, 0)], true, false);
     c.check("compressed catalog and metadata", &pdf.bytes);
 
-    // Forms: ordinary and unsigned are editable; populated signatures are not.
+    // Forms: ordinary, unsigned and signed ones are editable.
     c.check(
         "unsigned form",
         &form_pdf(
