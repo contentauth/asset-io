@@ -32,10 +32,10 @@ jobs:
         run: cargo binstall --no-confirm cargo-codspeed
 
       - name: Build benchmarks
-        run: cargo codspeed build --all-features
+        run: cargo codspeed build -m simulation,memory --all-features
 
       - name: Run benchmarks
         uses: CodSpeedHQ/action@3035313c2eadbc2a714709ef24bffd2f82b9c469 # v5.8.2
         with:
-          mode: simulation
+          mode: simulation,memory
           run: cargo codspeed run
