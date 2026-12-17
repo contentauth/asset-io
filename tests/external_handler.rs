@@ -15,15 +15,18 @@
 //! it writes by describing a plan. If this file stops compiling, a third party's
 //! handler would too.
 
-use asset_io::plan::validate;
-use asset_io::testing::Conformance;
+use std::{io::Cursor, sync::Arc};
+
 use asset_io::{
-    BoxFuture, ByteRange, Chunk, ContainerHandler, Error, Existing, FormatSpec, HandlerRegistry,
-    Io, ItemInfo, ItemKind, MetadataSlot, Name, PlanBuilder, Result, Role, SegmentId, SegmentKind,
-    Step, Structure, StructureBuilder, Updates, WritePlan,
+    container_api::{
+        attachment, handler, item_info, BoxFuture, ContainerHandler, Existing, FormatSpec, Io,
+        ItemInfo, MetadataSlot, PlanBuilder, Step, StructureBuilder, WritePlan,
+    },
+    plan::validate,
+    testing::Conformance,
+    Asset, ByteRange, Chunk, Error, HandlerRegistry, ItemKind, Name, Result, Role, SegmentId,
+    SegmentKind, Structure, Updates,
 };
-use std::io::Cursor;
-use std::sync::Arc;
 
 /// `TOY!`, then records of `[kind][len][len bytes]`. Kind `X` is XMP.
 #[derive(Debug)]
@@ -142,14 +145,50 @@ fn registry() -> HandlerRegistry {
     HandlerRegistry::new().with_handler(Toy)
 }
 
-fn write(updates: &Updates, bytes: &[u8]) -> (Vec<u8>, Structure) {
-    let mut src = Cursor::new(bytes.to_vec());
-    let s = registry().parse("toy", &mut src).unwrap();
-    let mut out = Cursor::new(Vec::new());
-    let structure = s
-        .write(&mut src, &mut out, updates, &mut |_: Chunk<'_>| Ok(()))
+#[test]
+fn author_state_and_item_descriptions_are_explicitly_scoped() {
+    let registry = registry();
+    let owner = registry.handler("toy").unwrap().clone();
+    let mut b = StructureBuilder::new(owner.clone(), "application/x-toy", 2);
+    b.attach("private handler state");
+    let id = b
+        .push_span(SegmentKind::Metadata, Name::Id(b'X' as u64), 0, 2, 0)
         .unwrap();
-    (out.into_inner(), structure)
+    b.item_of_segments(ItemInfo::xmp(), &[id]).unwrap();
+    let structure = b.finish().unwrap();
+    assert!(Arc::ptr_eq(handler(&structure), &owner));
+    assert_eq!(
+        attachment::<&str>(&structure),
+        Some(&"private handler state")
+    );
+    assert!(attachment::<u64>(&structure).is_none());
+    let item = structure.items().next().unwrap();
+    assert_eq!(item_info(item), &ItemInfo::xmp());
+    assert_eq!(item.kind(), ItemKind::Xmp);
+
+    let mut plan = PlanBuilder::new(&structure);
+    plan.attach(*attachment::<&str>(&structure).unwrap());
+    plan.copy_segment(id).unwrap();
+    plan.carry_items(|_| true);
+    let plan = plan.finish().unwrap();
+    validate(&plan, 2).unwrap();
+    assert_eq!(
+        attachment::<&str>(plan.structure()),
+        attachment::<&str>(&structure)
+    );
+    assert_eq!(
+        item_info(plan.structure().items().next().unwrap()),
+        item_info(item)
+    );
+}
+
+fn write(updates: &Updates, bytes: &[u8]) -> (Vec<u8>, Structure) {
+    let asset = Asset::open_with(&registry(), Cursor::new(bytes), Some("toy")).unwrap();
+    let mut out = Vec::new();
+    let structure = asset
+        .write(&mut out, updates, &mut |_: Chunk<'_>| Ok(()))
+        .unwrap();
+    (out, structure)
 }
 
 #[test]
@@ -171,10 +210,9 @@ fn set_replaces_in_place_and_remove_drops() {
 #[test]
 fn plan_is_data_that_can_be_checked_and_inspected() {
     let bytes = toy_bytes();
-    let mut src = Cursor::new(bytes.clone());
-    let s = registry().parse("toy", &mut src).unwrap();
+    let asset = Asset::open_with(&registry(), Cursor::new(&bytes), Some("toy")).unwrap();
     let updates = Updates::new().set_xmp(b"zz".to_vec());
-    let plan = s.write_plan(&mut src, &updates).unwrap();
+    let plan = asset.write_plan(&updates).unwrap();
     validate(&plan, bytes.len() as u64).unwrap();
 
     let put: usize = plan
@@ -225,7 +263,7 @@ impl ContainerHandler for Deaf {
 }
 
 #[test]
-#[should_panic(expected = "XMP is not what was set")]
+#[should_panic(expected = "XMP is still there after it was removed")]
 fn conformance_catches_a_handler_that_ignores_updates() {
     Conformance::new(Arc::new(Deaf)).check("deaf", &toy_bytes());
 }
@@ -234,7 +272,7 @@ fn conformance_catches_a_handler_that_ignores_updates() {
 fn executor_rejects_steps_that_do_not_match_the_structure() {
     let bytes = toy_bytes();
     let mut src = Cursor::new(bytes.clone());
-    let s = registry().parse("toy", &mut src).unwrap();
+    let s = Structure::parse(&registry(), &mut src, Some("toy")).unwrap();
     let id = |i| SegmentId::from_index(i).unwrap();
 
     // A plan for the same structure, but one record's payload is left out.
@@ -264,17 +302,17 @@ fn executor_rejects_steps_that_do_not_match_the_structure() {
 }
 
 /// Run `task` to the end, answering each request from `source` by hand.
-fn run_by_hand<T>(mut task: asset_io::Task<'_, T>, source: &[u8]) -> (Result<T>, usize) {
+fn run_by_hand<T>(mut task: asset_io::task::Task<'_, T>, source: &[u8]) -> (Result<T>, usize) {
     let mut requests = 0;
     loop {
         match task.resume() {
-            Ok(asset_io::Progress::Read(mut req)) => {
+            Ok(asset_io::task::Progress::Read(mut req)) => {
                 requests += 1;
                 let from = (req.offset() as usize).min(source.len());
                 let to = (from + req.window_len()).min(source.len());
                 req.buffer().extend_from_slice(&source[from..to]);
             }
-            Ok(asset_io::Progress::Done(v)) => return (Ok(v), requests),
+            Ok(asset_io::task::Progress::Done(v)) => return (Ok(v), requests),
             Ok(_) => unreachable!(),
             Err(e) => return (Err(e), requests),
         }
@@ -287,14 +325,19 @@ fn a_third_party_handler_runs_under_a_task_with_no_changes() {
     let reg = registry();
 
     // Parsing, with the I/O done here.
-    let (parsed, requests) =
-        run_by_hand(reg.parse_task("toy", bytes.len() as u64).unwrap(), &bytes);
+    let (parsed, requests) = run_by_hand(
+        Structure::parse_task(&reg, bytes.len() as u64, Some("toy")),
+        &bytes,
+    );
     let s = parsed.unwrap();
     assert_eq!(s.total_size(), bytes.len() as u64);
-    assert_eq!(requests, 1); // the whole of a small stream, in one window
+    assert_eq!(requests, 2); // detection and parsing use separate I/O windows
 
     // Detection by content, then the same parse.
-    let (parsed, _) = run_by_hand(reg.parse_detect_task(bytes.len() as u64), &bytes);
+    let (parsed, _) = run_by_hand(
+        Structure::parse_task(&reg, bytes.len() as u64, None),
+        &bytes,
+    );
     assert_eq!(parsed.unwrap().segments().len(), s.segments().len());
 
     // Planning a write, and running the plan step by step.
@@ -306,12 +349,12 @@ fn a_third_party_handler_runs_under_a_task_with_no_changes() {
     let mut out = Vec::new();
     loop {
         match run.step(&mut asset_io::NullSink).unwrap() {
-            asset_io::Action::Read { offset, buf } => {
+            asset_io::execute::Action::Read { offset, buf } => {
                 let at = offset as usize;
                 buf.copy_from_slice(&bytes[at..at + buf.len()]);
             }
-            asset_io::Action::Write(b) => out.extend_from_slice(b),
-            asset_io::Action::Done => break,
+            asset_io::execute::Action::Write(b) => out.extend_from_slice(b),
+            asset_io::execute::Action::Done => break,
             _ => unreachable!(),
         }
     }

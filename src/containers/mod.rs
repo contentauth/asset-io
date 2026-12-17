@@ -11,42 +11,60 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Built-in container handlers, one module per format, each behind its feature.
+//! The built-in container handlers, one module per Cargo feature.
 //!
-//! Each handler module ([`jpeg`], [`png`], [`bmff`], [`riff`], [`svg`], [`pdf`]) exposes `handler()`
-//! for registration plus direct `parse` and `write` functions. Most callers go
-//! through [`HandlerRegistry`] instead.
+//! Each enabled module exposes its handler type, `handler()` for registration
+//! and its `ID`; a few add options only their container has, such as ISO BMFF's
+//! `bmff::BmffUpdates`. Most callers never name a module: they
+//! use [`HandlerRegistry::builtin`], which holds every enabled handler.
 //!
 //! # Isolation
 //!
-//! Handlers are independent of one another and depend on the core only through its
-//! public API (items reachable from the crate root, plus [`plan`](crate::plan),
-//! [`jumbf`](crate::jumbf) and [`testing`](crate::testing)). The core in turn knows
-//! no handler except through `register_builtin`. `tests/container_isolation.rs`
-//! enforces this, so a handler can later move to its own crate unchanged.
-//!
-//! A handler that needs helpers keeps them private in its own module directory,
-//! as `bmff` does with its HEIF item reader.
+//! A handler module uses only the crate's public API, as a handler in another
+//! crate would, and keeps its helpers private in its own directory. The rest of
+//! the crate depends on no handler; [`HandlerRegistry::builtin`] is the one place
+//! the enabled handlers are assembled.
 
 use crate::HandlerRegistry;
 
 #[cfg(feature = "bmff")]
+#[cfg_attr(docsrs, doc(cfg(feature = "bmff")))]
 pub mod bmff;
+#[cfg(feature = "c2pa")]
+#[cfg_attr(docsrs, doc(cfg(feature = "c2pa")))]
+pub mod c2pa;
+#[cfg(feature = "gif")]
+#[cfg_attr(docsrs, doc(cfg(feature = "gif")))]
+pub mod gif;
+#[cfg(feature = "id3")]
+#[cfg_attr(docsrs, doc(cfg(feature = "id3")))]
+pub mod id3;
 #[cfg(feature = "jpeg")]
+#[cfg_attr(docsrs, doc(cfg(feature = "jpeg")))]
 pub mod jpeg;
 #[cfg(feature = "pdf")]
+#[cfg_attr(docsrs, doc(cfg(feature = "pdf")))]
 pub mod pdf;
 #[cfg(feature = "png")]
+#[cfg_attr(docsrs, doc(cfg(feature = "png")))]
 pub mod png;
 #[cfg(feature = "riff")]
+#[cfg_attr(docsrs, doc(cfg(feature = "riff")))]
 pub mod riff;
 #[cfg(feature = "svg")]
+#[cfg_attr(docsrs, doc(cfg(feature = "svg")))]
 pub mod svg;
+#[cfg(feature = "tiff")]
+#[cfg_attr(docsrs, doc(cfg(feature = "tiff")))]
+pub mod tiff;
+#[cfg(feature = "zip")]
+#[cfg_attr(docsrs, doc(cfg(feature = "zip")))]
+pub mod zip;
 
 /// Add the handler of every enabled format to `registry`.
 ///
-/// The one place the core reaches into the handlers; [`HandlerRegistry::builtin`]
-/// calls it.
+/// The one place the handlers are assembled; [`HandlerRegistry::builtin`] calls
+/// it.
 #[allow(unused_variables)]
 pub(crate) fn register_builtin(registry: &mut HandlerRegistry) {
     #[cfg(feature = "jpeg")]
@@ -61,4 +79,16 @@ pub(crate) fn register_builtin(registry: &mut HandlerRegistry) {
     registry.add_arc(svg::handler());
     #[cfg(feature = "pdf")]
     registry.add_arc(pdf::handler());
+    #[cfg(feature = "tiff")]
+    registry.add_arc(tiff::handler());
+    #[cfg(feature = "c2pa")]
+    registry.add_arc(c2pa::handler());
+    #[cfg(feature = "gif")]
+    registry.add_arc(gif::handler());
+    #[cfg(feature = "id3")]
+    registry.add_arc(id3::handler());
+    #[cfg(feature = "zip")]
+    registry.add_arc(zip::handler());
+    #[cfg(feature = "tiff")]
+    registry.add_arc(tiff::readonly_handler());
 }

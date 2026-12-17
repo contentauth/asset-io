@@ -14,71 +14,97 @@
 //! Registry of container handlers.
 //!
 //! Handlers are looked up by format string (a file extension or MIME type) or by
-//! sniffing the first bytes of a stream. A registry can extend another one: a
-//! caller's custom handlers are consulted first and the fallback (usually
-//! [`HandlerRegistry::builtin`]) only for formats they do not claim.
+//! matching caller-supplied header bytes. [`HandlerRegistry::new`] is empty;
+//! [`HandlerRegistry::builtin`] holds the handlers of the enabled container
+//! features. Registries are composed by adding handlers: the last registered
+//! wins, so a caller's handlers override built-in ones for the formats they
+//! claim, and are tried first when detecting.
+//!
+//! A registry only resolves handlers and format metadata; it never reads or
+//! parses a stream. Use [`Structure::parse`](crate::Structure::parse),
+//! [`Structure::parse_async`](crate::Structure::parse_async) or
+//! [`Structure::parse_task`](crate::Structure::parse_task) to select a handler and
+//! run its parser.
 
-use crate::error::{Error, Result};
-use crate::handler::{ContainerHandler, FormatSpec, ReadSeek, DETECT_LEN};
-use crate::structure::Structure;
-use crate::task::Task;
-use std::collections::HashMap;
-use std::io::SeekFrom;
-use std::sync::{Arc, OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
+
+use crate::handler::{ContainerHandler, FormatSpec, DETECT_LEN};
 
 /// Matching is case-insensitive and ignores surrounding whitespace and a leading dot.
 fn normalize(format: &str) -> String {
     format.trim().trim_start_matches('.').to_ascii_lowercase()
 }
 
-/// Handlers keyed by format string, with an optional fallback registry.
+/// Container handlers, keyed by the format strings they declare.
 ///
 /// Registering a handler for a format string that is already claimed replaces the
-/// earlier claim in this registry ("last registered wins"). The fallback is never
-/// modified.
-#[derive(Debug, Default)]
+/// earlier claim ("last registered wins"), and detection tries the most recently
+/// registered handler first. Registering a handler again moves it to the end.
+///
+/// Compose registries by adding handlers, not by layering them:
+///
+/// ```
+/// # use asset_io::HandlerRegistry;
+/// // Every enabled built-in handler, then the caller's own, which take precedence.
+/// let registry = HandlerRegistry::with_builtin().with_handlers(Vec::new());
+/// # let _ = registry;
+/// ```
+///
+/// A registry is a list of shared handlers, so cloning or extending one is cheap.
+#[derive(Debug, Default, Clone)]
 pub struct HandlerRegistry {
     by_format: HashMap<String, Arc<dyn ContainerHandler>>,
     /// Registration order, for detection (most recent first).
     ordered: Vec<Arc<dyn ContainerHandler>>,
-    fallback: Option<Arc<HandlerRegistry>>,
 }
 
 impl HandlerRegistry {
-    /// An empty registry with no fallback.
+    /// An empty registry.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// An empty registry that defers to `fallback` for anything it does not handle.
-    pub fn with_fallback(fallback: Arc<HandlerRegistry>) -> Self {
-        Self {
-            fallback: Some(fallback),
-            ..Self::default()
-        }
-    }
-
-    /// An empty registry that defers to [`builtin`](Self::builtin).
-    pub fn extending_builtin() -> Self {
-        Self::with_fallback(Self::builtin())
-    }
-
-    /// The handlers compiled into this crate (per enabled feature), shared.
-    pub fn builtin() -> Arc<HandlerRegistry> {
+    /// The handlers of every enabled container feature, shared. Empty when no
+    /// container feature is enabled.
+    pub fn builtin() -> Arc<Self> {
         static BUILTIN: OnceLock<Arc<HandlerRegistry>> = OnceLock::new();
-        BUILTIN
-            .get_or_init(|| {
-                let mut r = HandlerRegistry::new();
-                crate::containers::register_builtin(&mut r);
-                Arc::new(r)
-            })
-            .clone()
+        Arc::clone(BUILTIN.get_or_init(|| {
+            let mut registry = Self::new();
+            crate::containers::register_builtin(&mut registry);
+            Arc::new(registry)
+        }))
+    }
+
+    /// An owned registry holding the [built-in](Self::builtin) handlers, to add
+    /// more to.
+    pub fn with_builtin() -> Self {
+        Self::builtin().as_ref().clone()
     }
 
     /// Register `handler`, returning the registry for chaining.
     pub fn with_handler(mut self, handler: impl ContainerHandler + 'static) -> Self {
         self.add_handler(handler);
         self
+    }
+
+    /// Register each of `handlers` in order, returning the registry for chaining.
+    /// A crate that provides several handlers can export them as one list for
+    /// this.
+    pub fn with_handlers(
+        mut self,
+        handlers: impl IntoIterator<Item = Arc<dyn ContainerHandler>>,
+    ) -> Self {
+        self.extend(handlers);
+        self
+    }
+
+    /// Register every handler of `other`, in its registration order, so they take
+    /// precedence over handlers registered here before.
+    pub fn extend_from(&mut self, other: &HandlerRegistry) {
+        self.extend(other.ordered.iter().cloned());
     }
 
     /// Register `handler` for every format string it declares.
@@ -93,15 +119,22 @@ impl HandlerRegistry {
                 self.by_format.insert(normalize(f), handler.clone());
             }
         }
+        self.ordered.retain(|h| !Arc::ptr_eq(h, &handler));
         self.ordered.push(handler);
     }
 
+    /// Every registered handler, in registration order.
+    /// These are [`crate::container_api::ContainerHandler`]s, available to
+    /// compose registries and use container-specific hooks explicitly.
+    pub fn handlers(&self) -> impl Iterator<Item = &Arc<dyn ContainerHandler>> {
+        self.ordered.iter()
+    }
+
     /// The handler for a format string (extension or MIME type).
+    /// Advanced clients can call its [`compose`](ContainerHandler::compose)
+    /// hook; ordinary clients use [`crate::Asset::write`].
     pub fn handler(&self, format: &str) -> Option<&Arc<dyn ContainerHandler>> {
-        let key = normalize(format);
-        self.by_format
-            .get(&key)
-            .or_else(|| self.fallback.as_deref().and_then(|f| f.handler(format)))
+        self.by_format.get(&normalize(format))
     }
 
     /// The [id](ContainerHandler::id) of the container for a format string. Two
@@ -110,17 +143,14 @@ impl HandlerRegistry {
         Some(self.handler(format)?.id())
     }
 
-    /// The format a format string names, from the handler that serves it. The
-    /// fallback is consulted only when this registry does not claim the format.
+    /// The format a format string names, from the handler that serves it.
     pub fn format_for(&self, format: &str) -> Option<&FormatSpec> {
         let key = normalize(format);
-        match self.by_format.get(&key) {
-            Some(h) => h
-                .formats()
-                .iter()
-                .find(|spec| spec.format_strings().any(|f| normalize(f) == key)),
-            None => self.fallback.as_deref().and_then(|f| f.format_for(format)),
-        }
+        self.by_format
+            .get(&key)?
+            .formats()
+            .iter()
+            .find(|spec| spec.format_strings().any(|f| normalize(f) == key))
     }
 
     /// The media type for a format string (extension or media type): `"heic"`
@@ -137,92 +167,40 @@ impl HandlerRegistry {
         self.format_for(format).map(|spec| spec.extension)
     }
 
-    /// The container's own encoding of one metadata item for a format string; see
-    /// [`ContainerHandler::compose`].
-    pub fn compose(&self, format: &str, kind: crate::ItemKind, data: &[u8]) -> Result<Vec<u8>> {
-        self.handler(format)
-            .ok_or(Error::UnsupportedFormat)?
-            .compose(kind, data)
-    }
-
-    /// The handler that recognises `header` (the leading bytes of a stream). Handlers
-    /// registered here are tried most-recent first, then the fallback's.
+    /// The handler that recognises `header` (the leading bytes of a stream).
+    /// Handlers are tried most recently registered first.
     pub fn detect(&self, header: &[u8]) -> Option<&Arc<dyn ContainerHandler>> {
-        let n = header.len().min(DETECT_LEN);
-        let header = &header[..n];
-        self.ordered
-            .iter()
-            .rev()
-            .find(|h| h.detect(header))
-            .or_else(|| self.fallback.as_deref().and_then(|f| f.detect(header)))
+        let header = &header[..header.len().min(DETECT_LEN)];
+        self.ordered.iter().rev().find(|h| h.detect(header))
     }
 
-    /// Parse a stream as `format`.
-    pub fn parse(&self, format: &str, src: &mut dyn ReadSeek) -> Result<Structure> {
-        let h = self.handler(format).ok_or(Error::UnsupportedFormat)?;
-        Arc::clone(h).parse(src)
-    }
-
-    /// A task that parses a stream of `total` bytes as `format`, for a caller that
-    /// does its own I/O; see [`Task`]. Reports [`Error::UnsupportedFormat`] for a
-    /// format nobody claims.
-    pub fn parse_task(&self, format: &str, total: u64) -> Result<Task<'static, Structure>> {
-        let h = Arc::clone(self.handler(format).ok_or(Error::UnsupportedFormat)?);
-        Ok(Task::new(total, move |io| h.parse_async(io)))
-    }
-
-    /// Like [`parse_task`](Self::parse_task), identifying the container from the
-    /// leading bytes of the stream, which the task asks for first.
-    pub fn parse_detect_task(&self, total: u64) -> Task<'_, Structure> {
-        Task::new(total, move |mut io| async move {
-            let n = (DETECT_LEN as u64).min(total) as usize;
-            let head = io.fetch(0, n).await?.to_vec();
-            let h = Arc::clone(self.detect(&head).ok_or(Error::UnsupportedFormat)?);
-            h.parse_async(io).await
-        })
-    }
-
-    /// Parse a stream, identifying the container from its leading bytes. The stream
-    /// is rewound before parsing.
-    pub fn parse_detect(&self, src: &mut dyn ReadSeek) -> Result<Structure> {
-        let mut head = [0u8; DETECT_LEN];
-        src.seek(SeekFrom::Start(0))?;
-        let mut n = 0;
-        while n < head.len() {
-            let k = src.read(&mut head[n..])?;
-            if k == 0 {
-                break;
-            }
-            n += k;
-        }
-        src.seek(SeekFrom::Start(0))?;
-        let h = self.detect(&head[..n]).ok_or(Error::UnsupportedFormat)?;
-        Arc::clone(h).parse(src)
-    }
-
-    /// Every format string this registry (and its fallback) serves, sorted.
+    /// Every format string this registry serves, sorted.
     pub fn formats(&self) -> Vec<String> {
         let mut v: Vec<String> = self.by_format.keys().cloned().collect();
-        if let Some(f) = &self.fallback {
-            for k in f.formats() {
-                if !v.contains(&k) {
-                    v.push(k);
-                }
-            }
-        }
         v.sort();
         v
     }
 }
 
+impl Extend<Arc<dyn ContainerHandler>> for HandlerRegistry {
+    fn extend<I: IntoIterator<Item = Arc<dyn ContainerHandler>>>(&mut self, handlers: I) {
+        for handler in handlers {
+            self.add_arc(handler);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::{borrow::Cow, io::Cursor};
+
     use super::*;
-    use crate::segment::SegmentKind;
-    use crate::Updates;
-    use crate::{BoxFuture, ContainerHandler, Io, Name, Sink, StructureBuilder};
-    use std::borrow::Cow;
-    use std::io::Cursor;
+    use crate::{
+        container_api::{BoxFuture, ContainerHandler, ReadSeek, StructureBuilder},
+        io::Io,
+        segment::SegmentKind,
+        Error, Name, Result, Sink, Structure, Updates,
+    };
 
     /// A made-up container: `TOY!` then records of `[len][len bytes]`.
     /// Records are named by index with `Name::Id`, shown as `rec<N>`.
@@ -233,13 +211,16 @@ mod tests {
         fn id(&self) -> &'static str {
             "toy"
         }
+
         fn formats(&self) -> &[FormatSpec] {
             const F: &[FormatSpec] = &[FormatSpec::new("application/x-toy", "toy")];
             F
         }
+
         fn detect(&self, header: &[u8]) -> bool {
             header.starts_with(b"TOY!")
         }
+
         fn parse_async(self: Arc<Self>, mut io: Io) -> BoxFuture<'static, Result<Structure>> {
             Box::pin(async move {
                 let data = io.read_vec(0, io.len() as usize).await?;
@@ -259,6 +240,7 @@ mod tests {
                 b.finish()
             })
         }
+
         fn write(
             &self,
             _: &Structure,
@@ -269,8 +251,14 @@ mod tests {
         ) -> Result<Structure> {
             Err(Error::UnsupportedFormat)
         }
-        fn box_name(&self, name: Name) -> Option<Cow<'static, str>> {
-            match name {
+
+        fn box_name(
+            &self,
+            _: &Structure,
+            _: crate::SegmentId,
+            element: &crate::Segment,
+        ) -> Option<Cow<'static, str>> {
+            match element.name() {
                 Name::Id(n) => Some(Cow::Owned(format!("rec{n}"))),
                 Name::FourCC(cc) => Some(Cow::Owned(String::from_utf8_lossy(&cc).into_owned())),
                 _ => None,
@@ -290,16 +278,16 @@ mod tests {
     fn custom_handler_parses_names_and_tiles() {
         let reg = HandlerRegistry::new().with_handler(Toy);
         let bytes = toy_bytes();
-        let s = reg.parse("TOY", &mut Cursor::new(bytes.clone())).unwrap();
+        let s = Structure::parse(&reg, &mut Cursor::new(bytes.clone()), Some("TOY")).unwrap();
         assert_eq!(s.total_size(), bytes.len() as u64);
         assert_eq!(s.media_type(), "application/x-toy");
 
         let mut names = Vec::new();
         let mut next = 0;
-        s.elements(&mut Cursor::new(bytes.clone()), |_, e| {
+        s.elements(|id, e| {
             assert_eq!(e.range().offset(), next);
             next = e.range().end();
-            names.push(s.box_name(e.name()).map(|n| n.into_owned()));
+            names.push(s.box_name(id, e).map(|n| n.into_owned()));
             Ok(())
         })
         .unwrap();
@@ -323,29 +311,30 @@ mod tests {
         assert!(reg.handler(" .Toy ").is_some());
         assert!(reg.handler("APPLICATION/X-TOY").is_some());
         assert_eq!(reg.container_for("application/x-toy"), Some("toy"));
-        let s = reg.parse_detect(&mut Cursor::new(toy_bytes())).unwrap();
+        let s = Structure::parse(&reg, &mut Cursor::new(toy_bytes()), None).unwrap();
         assert_eq!(s.container_id(), "toy");
-        assert!(matches!(
-            reg.parse("xyz", &mut Cursor::new(toy_bytes())),
-            Err(Error::UnsupportedFormat)
-        ));
+        let s = Structure::parse(&reg, &mut Cursor::new(toy_bytes()), Some("xyz")).unwrap();
+        assert_eq!(s.container_id(), "toy");
     }
 
     #[test]
-    fn later_registration_wins_and_fallback_is_consulted() {
+    fn later_registration_wins_and_composition_copies_handlers() {
         #[derive(Debug)]
         struct Toy2;
         impl ContainerHandler for Toy2 {
             fn id(&self) -> &'static str {
                 "toy2"
             }
+
             fn formats(&self) -> &[FormatSpec] {
                 const F: &[FormatSpec] = &[FormatSpec::new("application/x-toy2", "toy")];
                 F
             }
+
             fn parse_async(self: Arc<Self>, _: Io) -> BoxFuture<'static, Result<Structure>> {
                 Box::pin(async { Err(Error::InvalidFormat("toy2".into())) })
             }
+
             fn write(
                 &self,
                 _: &Structure,
@@ -357,37 +346,39 @@ mod tests {
                 Err(Error::UnsupportedFormat)
             }
         }
-        let base = Arc::new(HandlerRegistry::new().with_handler(Toy));
-        let over = HandlerRegistry::with_fallback(base.clone()).with_handler(Toy2);
+        let base = HandlerRegistry::new().with_handler(Toy);
+        let mut over = HandlerRegistry::new();
+        over.extend_from(&base);
+        over.add_handler(Toy2);
 
-        // The override shadows the fallback for "toy"; the fallback still serves
-        // the format string the override does not claim.
+        // Content detection takes precedence over a mismatched explicit format.
         assert!(matches!(
-            over.parse("toy", &mut Cursor::new(toy_bytes())),
-            Err(Error::InvalidFormat(_))
+            Structure::parse(&over, &mut Cursor::new(toy_bytes()), Some("toy")),
+            Ok(s) if s.container_id() == "toy"
         ));
-        assert!(over
-            .parse("application/x-toy", &mut Cursor::new(toy_bytes()))
-            .is_ok());
-        // The fallback itself is untouched.
-        assert!(base.parse("toy", &mut Cursor::new(toy_bytes())).is_ok());
-    }
+        assert!(Structure::parse(
+            &over,
+            &mut Cursor::new(toy_bytes()),
+            Some("application/x-toy")
+        )
+        .is_ok());
+        assert_eq!(over.container_for("toy"), Some("toy2"));
+        // The registry it was composed from is untouched.
+        assert_eq!(base.container_for("toy"), Some("toy"));
+        assert!(Structure::parse(&base, &mut Cursor::new(toy_bytes()), Some("toy")).is_ok());
 
-    #[cfg(all(feature = "jpeg", feature = "png"))]
-    #[test]
-    fn builtin_handlers_are_registered_and_extendable() {
-        let b = HandlerRegistry::builtin();
-        for f in ["jpg", "JPEG", "image/jpeg", "png", "image/png"] {
-            assert!(b.handler(f).is_some(), "{f}");
-        }
-        assert_eq!(b.container_for("jpeg"), b.container_for("image/jpeg"));
-        assert!(b.detect(&[0xFF, 0xD8, 0xFF, 0xE0]).is_some());
-        assert!(b.detect(b"\x89PNG\r\n\x1a\n").is_some());
+        // Composing the other way round gives the other precedence.
+        let mut under = HandlerRegistry::new().with_handler(Toy2);
+        under.extend_from(&base);
+        assert_eq!(under.container_for("toy"), Some("toy"));
 
-        // A caller's registry extends the built-ins without copying them.
-        let ext = HandlerRegistry::extending_builtin().with_handler(Toy);
-        assert!(ext.handler("png").is_some());
-        assert!(ext.handler("toy").is_some());
-        assert!(b.handler("toy").is_none());
+        // Registering a handler again moves it last and reclaims its formats,
+        // without listing it twice.
+        let toy = Arc::clone(base.handler("toy").unwrap());
+        let again = over.clone().with_handlers([toy]);
+        assert_eq!(again.container_for("toy"), Some("toy"));
+        let ids: Vec<_> = again.handlers().map(|h| h.id()).collect();
+        assert_eq!(ids, ["toy2", "toy"]);
+        assert_eq!(again.formats(), over.formats());
     }
 }

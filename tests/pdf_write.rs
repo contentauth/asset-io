@@ -19,9 +19,10 @@
 
 mod pdf_support;
 
+use std::io::Cursor;
+
 use asset_io::{Chunk, Error, ItemKind, Role, Segment, SegmentKind, Sink, Updates};
 use pdf_support::*;
-use std::io::Cursor;
 
 #[test]
 fn unregistered_attachment_edits_fail_but_noop_copies_exactly() {
@@ -47,7 +48,7 @@ fn unregistered_attachment_edits_fail_but_noop_copies_exactly() {
     assert!(matches!(
         asset.write_with_sink(
             &mut output,
-            &Updates::new().set_jumbf(b"replacement".to_vec()),
+            &Updates::new().set_c2pa(b"replacement".to_vec()),
             &mut called
         ),
         Err(Error::UnsupportedFeature(_))
@@ -65,7 +66,7 @@ fn unregistered_attachment_edits_fail_but_noop_copies_exactly() {
     assert!(matches!(
         asset
             .structure()
-            .update_segment(&mut file, ItemKind::Jumbf, b"bad".to_vec()),
+            .update_segment(&mut file, ItemKind::C2pa, b"bad".to_vec()),
         Err(Error::UnsupportedFeature(_))
     ));
     assert_eq!(file.get_ref(), &original);
@@ -95,6 +96,7 @@ fn a_sink_sees_the_output_with_superseded_data_as_ordinary_bytes() {
         fn wants(&self, segment: &Segment, role: Role) -> bool {
             !(segment.kind() == SegmentKind::Metadata && role == Role::Payload)
         }
+
         fn chunk(&mut self, c: Chunk<'_>) -> asset_io::Result<()> {
             self.0.extend_from_slice(c.data);
             Ok(())
@@ -104,7 +106,7 @@ fn a_sink_sees_the_output_with_superseded_data_as_ordinary_bytes() {
     let mut pdf = writable_pdf();
     pdf.finish("/Root 1 0 R");
     let mut asset = Asset::from_source(Cursor::new(pdf.bytes)).unwrap();
-    let updates = Updates::new().set_jumbf(b"new-manifest".to_vec());
+    let updates = Updates::new().set_c2pa(b"new-manifest".to_vec());
     let mut output = Vec::new();
     let mut sink = SkipStores(Vec::new());
     let structure = asset
@@ -114,7 +116,7 @@ fn a_sink_sees_the_output_with_superseded_data_as_ordinary_bytes() {
     let reparsed = Asset::from_source(Cursor::new(&output)).unwrap();
     same_layout(&structure, reparsed.structure());
     let mut expected = Vec::new();
-    for kind in [ItemKind::Xmp, ItemKind::Jumbf] {
+    for kind in [ItemKind::Xmp, ItemKind::C2pa] {
         let range = payload_range(reparsed.structure(), kind);
         // The ranges are collected, then removed from the end backwards below.
         expected.push((range.offset as usize, range.end_offset() as usize));
@@ -138,7 +140,7 @@ fn signed_certified_and_unsupported_attachment_trees_reject_before_output() {
         b"<< /Type /Catalog /Names << /EmbeddedFiles << /Names [(Content Credentials) 2 0 R] >> >> >>",
     ] {
         let mut asset = Asset::from_source(Cursor::new(document(catalog, ""))).unwrap();
-        let updates = Updates::new().set_jumbf(b"new".to_vec());
+        let updates = Updates::new().set_c2pa(b"new".to_vec());
         let mut output = b"unchanged".to_vec();
         struct Called(bool);
         impl Sink for Called {
@@ -207,7 +209,7 @@ fn compressed_patches_and_changed_source_length_are_rejected_before_output() {
         .write(
             &mut shorter,
             &mut output,
-            &Updates::new().set_jumbf(b"new".to_vec()),
+            &Updates::new().set_c2pa(b"new".to_vec()),
             &mut asset_io::NullSink
         )
         .is_err());
@@ -222,7 +224,7 @@ fn the_written_file_reparses_to_what_was_planned_and_to_what_the_sink_saw() {
     let mut asset = Asset::from_source(Cursor::new(pdf.bytes)).unwrap();
     let updates = Updates::new()
         .set_xmp(b"<new/>".to_vec())
-        .set_jumbf(b"new-manifest".to_vec());
+        .set_c2pa(b"new-manifest".to_vec());
     let planned = asset.structure.plan(&mut asset.source, &updates).unwrap();
     let mut output = Vec::new();
     let written = asset.write(&mut output, &updates).unwrap();
@@ -247,6 +249,45 @@ fn writable_pdf() -> Pdf {
 }
 
 #[test]
+fn a_filtered_existing_store_is_extended_by_its_decoded_manifests() {
+    use asset_io::testing::c2pa_store;
+
+    let first = c2pa_store(&[b"m1"]);
+    let full = c2pa_store(&[b"m1", b"m2"]);
+    for filter in ["/Filter /FlateDecode", "/Filter /Crypt", "/Filter [/Crypt]"] {
+        let stored = if filter.contains("Flate") {
+            deflate(&first)
+        } else {
+            first.clone()
+        };
+        let mut pdf = writable_pdf();
+        pdf.stream(
+            5,
+            &format!("/Type /EmbeddedFile /Length {} {filter}", stored.len()),
+            &stored,
+        );
+        pdf.finish("/Root 1 0 R");
+        let mut asset = Asset::from_source(Cursor::new(&pdf.bytes)).unwrap();
+        assert_eq!(asset.jumbf().unwrap().unwrap(), first);
+        let mut output = Cursor::new(Vec::new());
+        let predicted = asset
+            .write(&mut output, &Updates::new().set_c2pa(full.clone()))
+            .unwrap();
+        // The original encoded bytes are untouched, so earlier hashes stay valid.
+        assert!(output.get_ref().starts_with(&pdf.bytes), "{filter}");
+        let mut reparsed = Asset::from_source(output).unwrap();
+        same_layout(&predicted, reparsed.structure());
+        assert_eq!(reparsed.jumbf().unwrap().unwrap(), full, "{filter}");
+
+        // Repeating the decoded store adds nothing, and is refused.
+        assert!(matches!(
+            asset.write(&mut Vec::new(), &Updates::new().set_c2pa(first.clone())),
+            Err(Error::UnsupportedFeature(_))
+        ));
+    }
+}
+
+#[test]
 fn incremental_write_combinations_preserve_prefix_and_predict_exact_layout() {
     for xmp in 0..3 {
         for jumbf in 0..3 {
@@ -261,8 +302,8 @@ fn incremental_write_combinations_preserve_prefix_and_predict_exact_layout() {
             };
             updates = match jumbf {
                 0 => updates,
-                1 => updates.remove_jumbf(),
-                _ => updates.set_jumbf(b"new-manifest".to_vec()),
+                1 => updates.remove_c2pa(),
+                _ => updates.set_c2pa(b"new-manifest".to_vec()),
             };
             let mut output = Cursor::new(Vec::new());
             let predicted = asset.write(&mut output, &updates).unwrap();
@@ -313,7 +354,7 @@ fn new_metadata_and_multiple_revisions_round_trip_and_empty_payloads_read_as_abs
                 &mut output,
                 &Updates::new()
                     .set_xmp(data.to_vec())
-                    .set_jumbf(data.to_vec()),
+                    .set_c2pa(data.to_vec()),
             )
             .unwrap();
         assert!(output.get_ref().starts_with(&bytes));
@@ -328,7 +369,7 @@ fn new_metadata_and_multiple_revisions_round_trip_and_empty_payloads_read_as_abs
     let mut asset = Asset::from_source(Cursor::new(&bytes)).unwrap();
     let mut output = Cursor::new(Vec::new());
     let structure = asset
-        .write(&mut output, &Updates::new().remove_xmp().remove_jumbf())
+        .write(&mut output, &Updates::new().remove_xmp().remove_c2pa())
         .unwrap();
     assert!(output.get_ref().starts_with(&bytes));
     let mut asset = Asset::from_source(output).unwrap();
@@ -363,7 +404,7 @@ fn writer_accepts_compressed_catalog_and_keeps_or_replaces_flate_metadata() {
         pdf.finish_stream("/Root 1 0 R", &[(1, 3, 0)], true, false);
         let original = pdf.bytes;
         let mut asset = Asset::from_source(Cursor::new(&original)).unwrap();
-        let updates = Updates::new().set_jumbf(b"new-manifest".to_vec());
+        let updates = Updates::new().set_c2pa(b"new-manifest".to_vec());
         let updates = if replace {
             updates.set_xmp(b"plain-xmp".to_vec())
         } else {
@@ -395,21 +436,21 @@ fn exact_length_finalization_changes_only_reserved_bytes() {
         .write(
             &mut output,
             &Updates::new()
-                .set_jumbf(vec![0; 32])
+                .set_c2pa(vec![0; 32])
                 .set_xmp(b"<xmp/>".to_vec()),
         )
         .unwrap();
     for length in [0, 31, 33] {
         let before = output.get_ref().clone();
         assert!(structure
-            .update_segment(&mut output, ItemKind::Jumbf, vec![1; length])
+            .update_segment(&mut output, ItemKind::C2pa, vec![1; length])
             .is_err());
         assert_eq!(&before, output.get_ref());
     }
     let before = output.get_ref().clone();
-    let range = payload_range(&structure, ItemKind::Jumbf);
+    let range = payload_range(&structure, ItemKind::C2pa);
     structure
-        .update_segment(&mut output, ItemKind::Jumbf, vec![7; 32])
+        .update_segment(&mut output, ItemKind::C2pa, vec![7; 32])
         .unwrap();
     assert_eq!(
         &before[..range.offset as usize],
@@ -492,11 +533,11 @@ fn unsigned_forms_and_empty_signature_fields_are_preserved() {
             let mut asset = Asset::from_source(Cursor::new(&original)).unwrap();
             let mut output = Cursor::new(Vec::new());
             let predicted = asset
-                .write(&mut output, &Updates::new().set_jumbf(vec![0; 32]))
+                .write(&mut output, &Updates::new().set_c2pa(vec![0; 32]))
                 .unwrap();
             assert!(output.get_ref().starts_with(&original));
             predicted
-                .update_segment(&mut output, ItemKind::Jumbf, vec![1; 32])
+                .update_segment(&mut output, ItemKind::C2pa, vec![1; 32])
                 .unwrap();
             let mut reparsed = Asset::from_source(output).unwrap();
             same_layout(&predicted, reparsed.structure());
@@ -549,7 +590,7 @@ fn populated_signature_fields_including_inherited_types_block_edits_and_patches(
             let mut asset = Asset::from_source(Cursor::new(bytes)).unwrap();
             let mut output = Cursor::new(b"unchanged".to_vec());
             let error = asset
-                .write(&mut output, &Updates::new().set_jumbf(vec![0; 32]))
+                .write(&mut output, &Updates::new().set_c2pa(vec![0; 32]))
                 .unwrap_err();
             assert!(
                 matches!(error, Error::UnsupportedFeature(reason) if reason.contains("populated signature")),
@@ -558,7 +599,7 @@ fn populated_signature_fields_including_inherited_types_block_edits_and_patches(
             // There is no store to patch, and the document could not be edited anyway.
             assert!(asset
                 .structure()
-                .update_segment(&mut output, ItemKind::Jumbf, vec![0; 32])
+                .update_segment(&mut output, ItemKind::C2pa, vec![0; 32])
                 .is_err());
             assert_eq!(output.get_ref(), b"unchanged");
         }
@@ -693,7 +734,7 @@ fn malformed_attachment_tree_does_not_hide_readable_metadata_but_blocks_writing(
     assert_eq!(asset.xmp().unwrap().unwrap(), b"<xmp/>");
     let mut output = Cursor::new(b"unchanged".to_vec());
     assert!(matches!(
-        asset.write(&mut output, &Updates::new().remove_jumbf()),
+        asset.write(&mut output, &Updates::new().remove_c2pa()),
         Err(Error::InvalidFormat(_))
     ));
     assert_eq!(output.get_ref(), b"unchanged");
@@ -703,7 +744,8 @@ fn malformed_attachment_tree_does_not_hide_readable_metadata_but_blocks_writing(
 fn every_kind_of_document_conforms() {
     use asset_io::testing::Conformance;
 
-    let c = Conformance::new(asset_io::containers::pdf::handler()).jumbf(Some(b"STORE".to_vec()));
+    let c = Conformance::new(asset_io::containers::pdf::handler())
+        .c2pa(Some(asset_io::testing::c2pa_store_of_len(64)));
     let finished = |mut pdf: Pdf| {
         pdf.finish("/Root 1 0 R /ID [<0102> <0304>] /Info 8 0 R");
         pdf.bytes
@@ -772,4 +814,315 @@ fn every_kind_of_document_conforms() {
     pdf.object(8, 0, b"<< /Producer (second) >>");
     pdf.finish(&format!("/Root 1 0 R /Prev {previous}"));
     c.check("two revisions", &pdf.bytes);
+}
+
+mod update_manifests {
+    use std::io::Cursor;
+
+    use asset_io::{labels, testing::c2pa_store, ItemKind, SegmentKind, Updates};
+
+    use super::{document, same_layout, Asset};
+
+    fn manifest(n: u8) -> Vec<u8> {
+        vec![n; 4000]
+    }
+
+    fn write(bytes: &[u8], updates: &Updates) -> Vec<u8> {
+        let mut asset = Asset::from_source(Cursor::new(bytes)).unwrap();
+        let mut output = Cursor::new(Vec::new());
+        let planned = asset.write(&mut output, updates).unwrap();
+        let output = output.into_inner();
+        let reparsed = Asset::from_source(Cursor::new(&output)).unwrap();
+        same_layout(&planned, reparsed.structure());
+        output
+    }
+
+    fn open(bytes: &[u8]) -> Asset<Cursor<&[u8]>> {
+        Asset::from_source(Cursor::new(bytes)).unwrap()
+    }
+
+    /// The store a reader sees: every revision's, combined.
+    fn combined(bytes: &[u8]) -> Option<Vec<u8>> {
+        open(bytes).jumbf().unwrap()
+    }
+
+    /// The bytes of the active store, as stored in the file.
+    fn active(bytes: &[u8]) -> Vec<u8> {
+        let mut asset = open(bytes);
+        let item = asset.structure.c2pa_item().unwrap().unwrap().clone();
+        asset.structure.read_item(&mut asset.source, &item).unwrap()
+    }
+
+    fn earlier(bytes: &[u8]) -> usize {
+        open(bytes)
+            .structure
+            .items_labelled(ItemKind::C2pa, labels::SUPERSEDED)
+            .count()
+    }
+
+    #[test]
+    fn an_update_adds_only_the_new_manifest() {
+        let manifests: Vec<_> = (1..=6).map(manifest).collect();
+        let mut bytes = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[&manifests[0]])),
+        );
+        let mut growth = Vec::new();
+        for n in 2..=manifests.len() {
+            let refs: Vec<&[u8]> = manifests[..n].iter().map(Vec::as_slice).collect();
+            let full = c2pa_store(&refs);
+            let next = write(&bytes, &Updates::new().set_c2pa(full.clone()));
+            growth.push(next.len() - bytes.len());
+
+            // The revision holds only what it adds; the reader sees the whole store.
+            assert_eq!(active(&next), c2pa_store(&[&manifests[n - 1]]));
+            assert_eq!(combined(&next), Some(full));
+            assert_eq!(earlier(&next), n - 1);
+            bytes = next;
+        }
+        // Each save adds about one manifest, however many came before.
+        let first = growth[0];
+        assert!(first > 4000, "{growth:?}");
+        for added in &growth {
+            assert!(added.abs_diff(first) < 100, "{growth:?}");
+        }
+    }
+
+    #[test]
+    fn earlier_stores_are_ordinary_data_to_a_hash() {
+        let first = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1"])),
+        );
+        let second = write(
+            &first,
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1", b"m2"])),
+        );
+        let mut asset = open(&second);
+        let Asset { source, structure } = &mut asset;
+        let item = structure
+            .items_labelled(ItemKind::C2pa, labels::SUPERSEDED)
+            .next()
+            .unwrap();
+        assert_eq!(
+            structure.read_item(source, item).unwrap(),
+            c2pa_store(&[b"m1"])
+        );
+        let extent = item.extents().next().unwrap();
+        let segment = structure.segment(extent.segment()).unwrap();
+        assert_eq!(segment.kind(), SegmentKind::Other);
+    }
+
+    #[test]
+    fn a_store_that_extends_the_last_is_written_as_its_addition() {
+        let first = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1"])),
+        );
+        let full = c2pa_store(&[b"m1", b"m2"]);
+        let second = write(&first, &Updates::new().set_c2pa(full.clone()));
+        assert_eq!(active(&second), c2pa_store(&[b"m2"]));
+        assert_eq!(combined(&second), Some(full));
+    }
+
+    #[test]
+    fn a_store_that_adds_nothing_or_does_not_extend_the_last_is_refused() {
+        let first = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1", b"m2"])),
+        );
+        for store in [
+            c2pa_store(&[b"x1", b"x2"]),
+            c2pa_store(&[b"m1"]),
+            c2pa_store(&[b"m1", b"m2"]),
+            c2pa_store(&[]),
+            b"not-jumbf".to_vec(),
+        ] {
+            let mut asset = open(&first);
+            let result = asset.write(&mut Vec::new(), &Updates::new().set_c2pa(store));
+            assert!(
+                matches!(result, Err(asset_io::Error::UnsupportedFeature(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_store_after_removal_starts_again() {
+        let first = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1"])),
+        );
+        let second = write(
+            &first,
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1", b"m2"])),
+        );
+        let removed = write(&second, &Updates::new().remove_c2pa());
+        let fresh = c2pa_store(&[b"x1"]);
+        let third = write(&removed, &Updates::new().set_c2pa(fresh.clone()));
+        assert_eq!(active(&third), fresh);
+        assert_eq!(earlier(&third), 0);
+        assert_eq!(combined(&third), Some(fresh));
+    }
+
+    #[test]
+    fn a_removed_store_stays_removed() {
+        let first = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1"])),
+        );
+        let second = write(
+            &first,
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1", b"m2"])),
+        );
+        let removed = write(&second, &Updates::new().remove_c2pa());
+        assert_eq!(open(&removed).structure.items_of(ItemKind::C2pa).count(), 0);
+        assert_eq!(combined(&removed), None);
+    }
+
+    #[test]
+    fn keeping_the_store_keeps_its_history() {
+        let first = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1"])),
+        );
+        let full = c2pa_store(&[b"m1", b"m2"]);
+        let second = write(&first, &Updates::new().set_c2pa(full.clone()));
+        let kept = write(&second, &Updates::new().set_xmp(b"<xmp/>".to_vec()));
+        assert_eq!(combined(&kept), Some(full));
+        assert_eq!(earlier(&kept), 1);
+    }
+
+    #[test]
+    fn a_data_hash_excludes_only_the_active_store() {
+        let first = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1"])),
+        );
+        let updates = Updates::new().set_c2pa(c2pa_store(&[b"m1", b"m2"]));
+        let mut asset = Asset::from_source(Cursor::new(first.as_slice())).unwrap();
+        let mut output = Cursor::new(Vec::new());
+        let written = asset.write(&mut output, &updates).unwrap();
+        let second = output.into_inner();
+        let parsed = open(&second);
+
+        let mut expected = None;
+        for structure in [&written, &parsed.structure] {
+            let item = structure.c2pa_item().unwrap().unwrap();
+            let segment = structure
+                .segment(item.extents().next().unwrap().segment())
+                .unwrap();
+            let exclusions = structure.c2pa_data_hash_exclusions(item).unwrap();
+            assert_eq!(exclusions, [segment.range()]);
+            assert_eq!(
+                &second[segment.range().offset() as usize..segment.range().end() as usize],
+                c2pa_store(&[b"m2"]).as_slice()
+            );
+            // The earlier revision's store is part of the hashed prefix.
+            assert!(exclusions[0].offset() >= first.len() as u64);
+            let earlier = structure
+                .items_labelled(ItemKind::C2pa, labels::SUPERSEDED)
+                .next()
+                .unwrap();
+            assert!(matches!(
+                structure.c2pa_data_hash_exclusions(earlier),
+                Err(asset_io::Error::InvalidFormat(_))
+            ));
+            assert_eq!(*expected.get_or_insert(exclusions.clone()), exclusions);
+        }
+    }
+
+    /// Patch the store of `bytes` in place with the whole store `store`.
+    fn patch(bytes: &[u8], store: &[u8]) -> asset_io::Result<Vec<u8>> {
+        let mut asset = Asset::from_source(Cursor::new(bytes.to_vec())).unwrap();
+        asset.structure.patch_c2pa_store(&mut asset.source, store)?;
+        Ok(asset.source.into_inner())
+    }
+
+    #[test]
+    fn signing_fills_the_placeholder_of_the_latest_revision() {
+        let first = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1"])),
+        );
+        let placed = write(
+            &first,
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1", b"placeholder"])),
+        );
+        let signed = c2pa_store(&[b"m1", b"signed-mfst"]);
+        let patched = patch(&placed, &signed).unwrap();
+
+        // Only the latest revision's store changed: the earlier revision is intact,
+        // and the reader sees the signed store.
+        assert_eq!(patched.len(), placed.len());
+        assert!(patched.starts_with(&first));
+        assert_eq!(active(&patched), c2pa_store(&[b"signed-mfst"]));
+        assert_eq!(combined(&patched), Some(signed.clone()));
+
+        // Prepared against the read-only source and applied to a copy, as a caller
+        // writing to another stream does.
+        let asset = open(&placed);
+        let mut source = Cursor::new(placed.as_slice());
+        let prepared = asset
+            .structure
+            .prepare_c2pa_patch(&mut source, &signed)
+            .unwrap();
+        let mut copy = Cursor::new(placed.clone());
+        prepared.apply(&mut copy).unwrap();
+        assert_eq!(copy.into_inner(), patched);
+    }
+
+    #[test]
+    fn a_patch_cannot_change_earlier_revisions() {
+        let first = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1"])),
+        );
+        let placed = write(
+            &first,
+            &Updates::new().set_c2pa(c2pa_store(&[b"m1", b"placeholder"])),
+        );
+        for store in [
+            c2pa_store(&[b"x1", b"signed-mfst"]),
+            c2pa_store(&[b"signed-mfst"]),
+        ] {
+            let result = patch(&placed, &store);
+            assert!(
+                matches!(result, Err(asset_io::Error::UnsupportedFeature(_))),
+                "{result:?}"
+            );
+        }
+        // The right history, but not the placeholder's length.
+        assert!(patch(&placed, &c2pa_store(&[b"m1", b"too long, signed"])).is_err());
+    }
+
+    #[test]
+    fn a_whole_latest_store_is_patched_whole() {
+        // An earlier store that is not JUMBF has no manifests to repeat, so the
+        // latest store is written, and read, whole.
+        let first = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(b"legacy".to_vec()),
+        );
+        let placed = write(
+            &first,
+            &Updates::new().set_c2pa(c2pa_store(&[b"placeholder"])),
+        );
+        assert_eq!(earlier(&placed), 1);
+        let signed = c2pa_store(&[b"signed-mfst"]);
+        let patched = patch(&placed, &signed).unwrap();
+        assert_eq!(active(&patched), signed);
+        assert_eq!(combined(&patched), Some(signed));
+    }
+
+    #[test]
+    fn a_single_store_is_patched_whole() {
+        let placed = write(
+            &document(b"<< /Type /Catalog >>", ""),
+            &Updates::new().set_c2pa(c2pa_store(&[b"placeholder"])),
+        );
+        let signed = c2pa_store(&[b"signed-mfst"]);
+        let patched = patch(&placed, &signed).unwrap();
+        assert_eq!(combined(&patched), Some(signed));
+    }
 }

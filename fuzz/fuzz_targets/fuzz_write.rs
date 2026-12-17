@@ -13,10 +13,10 @@
 
 #![no_main]
 
-use asset_io::containers::bmff::BmffUpdates;
-use asset_io::{HandlerRegistry, NullSink, Updates};
-use libfuzzer_sys::fuzz_target;
 use std::io::Cursor;
+
+use asset_io::{containers::bmff::BmffUpdates, HandlerRegistry, NullSink, Structure, Updates};
+use libfuzzer_sys::fuzz_target;
 
 const XPACKET: &[u8] = b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
 <x:xmpmeta xmlns:x=\"adobe:ns:meta/\"/><?xpacket end=\"w\"?>";
@@ -24,23 +24,24 @@ const XPACKET: &[u8] = b"<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\
 fuzz_target!(|data: &[u8]| {
     let registry = HandlerRegistry::builtin();
     let mut src = Cursor::new(data);
-    let structure = match registry.parse_detect(&mut src) {
+    let structure = match Structure::parse(&registry, &mut src, None) {
         Ok(s) => s,
-        Err(_) => match registry.parse("svg", &mut src) {
+        Err(_) => match Structure::parse(&registry, &mut src, Some("svg")) {
             Ok(s) => s,
             Err(_) => return,
         },
     };
 
+    let store = asset_io::testing::c2pa_store(&[b"manifest"]);
     let cases = [
         Updates::new(),
         Updates::new().set_xmp(b"<test>fuzz</test>".to_vec()),
         Updates::new().set_xmp(XPACKET.to_vec()),
-        Updates::new().set_jumbf(b"jumbf".to_vec()),
-        Updates::new().set_jumbf(b"jumbf".to_vec()).as_update(),
+        Updates::new().set_c2pa(store.clone()),
+        Updates::new().set_c2pa(store.clone()).as_update(),
         Updates::new().set_merkle(vec![vec![0u8; 8]; 2]),
-        Updates::new().set_jumbf(b"jumbf".to_vec()).remove_merkle(),
-        Updates::new().remove_jumbf(),
+        Updates::new().set_c2pa(store.clone()).remove_merkle(),
+        Updates::new().remove_c2pa(),
         Updates::new().remove_xmp(),
     ];
     for updates in &cases {

@@ -12,11 +12,12 @@
 // each license.
 
 //! Parsing a PDF reads what the catalog points at, not the payloads, so its cost does
-//! not grow with their size: `cargo bench --no-default-features --features pdf --bench pdf`.
+//! not grow with their size: `cargo bench -p asset-io-pdf --bench pdf`.
 
-use asset_io::{HandlerRegistry, NullSink, Updates};
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 use std::io::Cursor;
+
+use asset_io::{HandlerRegistry, NullSink, Structure, Updates};
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 
 fn document(payload_size: usize) -> Vec<u8> {
     let mut data = b"%PDF-1.7\n".to_vec();
@@ -37,7 +38,7 @@ fn document(payload_size: usize) -> Vec<u8> {
 }
 
 fn parse(c: &mut Criterion) {
-    let registry = HandlerRegistry::builtin();
+    let registry = HandlerRegistry::new().with_handler(asset_io::containers::pdf::PdfHandler);
     let mut group = c.benchmark_group("pdf_parse");
     for payload_size in [1024, 1024 * 1024, 8 * 1024 * 1024] {
         let data = document(payload_size);
@@ -46,9 +47,12 @@ fn parse(c: &mut Criterion) {
             &data,
             |b, data| {
                 b.iter(|| {
-                    let structure = registry
-                        .parse("pdf", &mut Cursor::new(black_box(data.as_slice())))
-                        .unwrap();
+                    let structure = Structure::parse(
+                        &registry,
+                        &mut Cursor::new(black_box(data.as_slice())),
+                        Some("pdf"),
+                    )
+                    .unwrap();
                     black_box(structure);
                 });
             },
@@ -59,11 +63,11 @@ fn parse(c: &mut Criterion) {
 
 /// Planning an edit is independent of the payload size too: the source is copied, not read.
 fn plan(c: &mut Criterion) {
-    let registry = HandlerRegistry::builtin();
+    let registry = HandlerRegistry::new().with_handler(asset_io::containers::pdf::PdfHandler);
     let mut group = c.benchmark_group("pdf_plan");
     for payload_size in [1024, 1024 * 1024, 8 * 1024 * 1024] {
         let data = document(payload_size);
-        let structure = registry.parse("pdf", &mut Cursor::new(&data)).unwrap();
+        let structure = Structure::parse(&registry, &mut Cursor::new(&data), Some("pdf")).unwrap();
         let updates = Updates::new().set_xmp(b"<x:xmpmeta/>".to_vec());
         group.bench_with_input(
             BenchmarkId::from_parameter(payload_size),
@@ -83,11 +87,11 @@ fn plan(c: &mut Criterion) {
 }
 
 fn write(c: &mut Criterion) {
-    let registry = HandlerRegistry::builtin();
+    let registry = HandlerRegistry::new().with_handler(asset_io::containers::pdf::PdfHandler);
     let mut group = c.benchmark_group("pdf_write");
     for payload_size in [1024 * 1024, 8 * 1024 * 1024] {
         let data = document(payload_size);
-        let structure = registry.parse("pdf", &mut Cursor::new(&data)).unwrap();
+        let structure = Structure::parse(&registry, &mut Cursor::new(&data), Some("pdf")).unwrap();
         let updates = Updates::new().set_xmp(b"<x:xmpmeta/>".to_vec());
         group.throughput(criterion::Throughput::Bytes(data.len() as u64));
         group.bench_with_input(

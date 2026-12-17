@@ -1,0 +1,89 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    environment:
+      name: publish
+      url: https://crates.io/crates/asset-io
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require main branch
+        run: test "$GITHUB_REF" = "refs/heads/main"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check release version
+        id: version
+        shell: bash
+        run: |
+          version="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "asset-io") | .version')"
+          tag="v$version"
+          versions="$(curl --fail --silent --show-error \
+            --user-agent "asset-io-release-workflow (https://github.com/contentauth/asset-io)" \
+            https://crates.io/api/v1/crates/asset-io/versions)"
+          jq -e '.versions | type == "array"' <<<"$versions" >/dev/null
+          if jq -e --arg version "$version" '.versions | any(.num == $version)' <<<"$versions" >/dev/null; then
+            echo "asset-io $version is already published on crates.io" >&2
+            exit 1
+          fi
+
+          set +e
+          git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            echo "Git tag $tag already exists" >&2
+            exit 1
+          elif [ "$status" -ne 2 ]; then
+            echo "Unable to check whether Git tag $tag exists" >&2
+            exit "$status"
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      # The release PR (release-plz.yml) adds this section; checked before
+      # publishing so a missing entry stops the release early.
+      - name: Extract release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v heading="## [$VERSION]" '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          if ! grep -q '[^[:space:]]' "$RUNNER_TEMP/release-notes.md"; then
+            echo "CHANGELOG.md has no entry for $VERSION; merge the release PR first" >&2
+            exit 1
+          fi
+
+      - name: Test all features
+        run: cargo test --locked -p asset-io --all-features
+
+      - name: Authenticate with crates.io
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish crate
+        run: cargo publish --locked -p asset-io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ steps.version.outputs.tag }}" --target "$GITHUB_SHA" --title "${{ steps.version.outputs.tag }}" --notes-file "$RUNNER_TEMP/release-notes.md"

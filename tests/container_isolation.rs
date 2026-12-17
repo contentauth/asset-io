@@ -1,136 +1,182 @@
-//! Keeps the handlers in `src/containers` separable from the core and from each
-//! other, so each can become its own crate: a handler may use only the core's
-//! public API and the external crates it owns.
+// Copyright 2026 Adobe. All rights reserved.
+// This file is licensed to you under the Apache License,
+// Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+// or the MIT license (http://opensource.org/licenses/MIT),
+// at your option.
 
-use std::fs;
-use std::path::{Path, PathBuf};
+// Unless required by applicable law or agreed to in writing,
+// this software is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR REPRESENTATIONS OF ANY KIND, either express or
+// implied. See the LICENSE-MIT and LICENSE-APACHE files for the
+// specific language governing permissions and limitations under
+// each license.
 
-/// Core modules a handler must reach through the crate root instead.
-const PRIVATE_CORE: &[&str] = &[
-    "crc",
-    "error",
-    "execute",
-    "handler",
-    "mapped",
-    "plan_builder",
-    "range",
-    "registry",
-    "segment",
-    "sink",
-    "structure",
-    "task",
-    "thumbnail",
-    "tiff",
-    "updates",
-    "walk",
-    "xmp",
+//! The built-in containers are modules, so these checks keep the boundaries
+//! separate crates would: the rest of the crate depends on no container, no
+//! container depends on another, and containers use only the public API.
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+const CONTAINERS: &[&str] = &[
+    "bmff", "c2pa", "gif", "id3", "jpeg", "pdf", "png", "riff", "svg", "tiff", "zip",
+];
+
+/// Public modules a container may reach through `crate::`; everything else it
+/// uses comes from the crate root's client re-exports. Advanced client modules
+/// are available to tests; production handlers use `container_api`.
+const PUBLIC_MODULES: &[&str] = &[
+    "container_api",
     "containers",
+    "execute",
+    "io",
+    "jumbf",
+    "labels",
+    "plan",
+    "task",
+    "testing",
+    "transfer",
 ];
 
-const HANDLERS: &[&str] = &["jpeg", "png", "bmff", "riff", "svg", "pdf"];
+#[test]
+fn root_exports_only_client_types() {
+    let removed = [
+        "ContainerHandler",
+        "FormatSpec",
+        "StructureBuilder",
+        "ItemInfo",
+        "PlanBuilder",
+        "MetadataUpdate",
+        "MetadataSlot",
+        "Existing",
+        "BoxFuture",
+        "ReadSeek",
+        "ReadWriteSeek",
+        "DETECT_LEN",
+        "Crc32",
+        "MAX_SEGMENTS",
+        "MAX_SEGMENT_SIZE",
+        "Io",
+        "Reader",
+        "DEFAULT_WINDOW",
+        "Task",
+        "Progress",
+        "ReadRequest",
+        "block_on",
+        "Action",
+        "Execution",
+        "Step",
+        "WritePlan",
+    ];
+    let root = fs::read_to_string(src().join("lib.rs")).unwrap();
+    for statement in root.split(';') {
+        let Some((_, exports)) = statement.split_once("pub use ") else {
+            continue;
+        };
+        assert!(!exports.contains('*'), "wildcard root export: {exports}");
+        for name in exports.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+            assert!(
+                !removed.contains(&name),
+                "author/advanced root export: {name}"
+            );
+        }
+    }
+}
 
-/// External crates a handler owns; no other handler may use them.
-const OWNED_DEPS: &[(&str, &str)] = &[("jpeg", "md5"), ("jpeg", "memchr"), ("svg", "quick_xml")];
-const ALL_DEPS: &[&str] = &[
-    "md5",
-    "memchr",
-    "quick_xml",
-    "flate2",
-    "brotli_decompressor",
-    "memmap2",
-];
-
-fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
-            sources(&path, out);
+            rust_files(&path, out);
         } else if path.extension().is_some_and(|e| e == "rs") {
             out.push(path);
         }
     }
 }
 
-/// The handler a file belongs to: `jpeg` for `jpeg.rs`, `pdf` for `pdf/lexer.rs`.
-fn handler_of(containers: &Path, file: &Path) -> Option<String> {
-    let rel = file.strip_prefix(containers).unwrap();
-    let first = rel.components().next()?.as_os_str().to_str()?;
-    let name = first.strip_suffix(".rs").unwrap_or(first);
-    HANDLERS.contains(&name).then(|| name.to_string())
+fn src() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")
 }
 
-fn code(line: &str) -> &str {
-    line.split("//").next().unwrap_or("")
-}
-
-fn uses(line: &str, path: &str) -> bool {
-    let mut rest = line;
-    while let Some(i) = rest.find(path) {
-        let before = rest[..i].chars().next_back();
-        if !before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-            return true;
-        }
-        rest = &rest[i + path.len()..];
-    }
-    false
+/// Code lines of a file, without comments (which may name anything).
+fn code(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .map(str::to_owned)
+        .collect()
 }
 
 #[test]
-fn handlers_use_only_the_public_core_and_their_own_dependencies() {
-    let containers = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/containers");
+fn the_rest_of_the_crate_depends_on_no_container() {
     let mut files = Vec::new();
-    sources(&containers, &mut files);
-    let mut problems = Vec::new();
-
-    for file in files {
-        let Some(owner) = handler_of(&containers, &file) else {
+    rust_files(&src(), &mut files);
+    for path in files {
+        let rel = path.strip_prefix(src()).unwrap();
+        if rel.starts_with("containers") {
             continue;
-        };
-        let text = fs::read_to_string(&file).unwrap();
-        for (n, line) in text.lines().enumerate() {
-            let line = code(line);
-            let at = |msg: String| format!("{}:{}: {msg}", file.display(), n + 1);
-
-            for m in PRIVATE_CORE {
-                if uses(line, &format!("crate::{m}::")) {
-                    problems.push(at(format!(
-                        "crate::{m} is not public API; use the crate root"
-                    )));
-                }
+        }
+        for line in code(&path) {
+            if !line.contains("containers") {
+                continue;
             }
-            for h in HANDLERS.iter().filter(|h| **h != owner) {
-                if uses(line, &format!("super::{h}")) || uses(line, &format!("containers::{h}")) {
-                    problems.push(at(format!("handlers must not depend on `{h}`")));
-                }
-            }
-            for dep in ALL_DEPS {
-                let owned = OWNED_DEPS.iter().any(|(h, d)| *h == owner && d == dep);
-                if !owned && uses(line, &format!("{dep}::")) {
-                    problems.push(at(format!("`{owner}` does not own the `{dep}` dependency")));
-                }
-            }
+            let allowed = (rel == Path::new("lib.rs") && line.trim() == "pub mod containers;")
+                || (rel == Path::new("registry.rs")
+                    && line.contains("crate::containers::register_builtin"));
+            assert!(allowed, "{}: {line}", rel.display());
         }
     }
-    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }
 
 #[test]
-fn the_core_reaches_handlers_only_through_register_builtin() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    sources(&src, &mut files);
-    let containers = src.join("containers");
-    let mut problems = Vec::new();
-
-    for file in files.iter().filter(|f| !f.starts_with(&containers)) {
-        let text = fs::read_to_string(file).unwrap();
-        for (n, line) in text.lines().enumerate() {
-            let line = code(line);
-            // Doc and comment lines are stripped by `code`; only real paths remain.
-            if uses(line, "containers::") && !line.contains("register_builtin") {
-                problems.push(format!("{}:{}: {}", file.display(), n + 1, line.trim()));
+fn containers_use_the_public_api_and_not_each_other() {
+    for name in CONTAINERS {
+        let mut files = Vec::new();
+        rust_files(&src().join("containers").join(name), &mut files);
+        assert!(!files.is_empty(), "{name}: no sources");
+        for path in files {
+            let rel = path.strip_prefix(src()).unwrap().display().to_string();
+            let mut in_tests = path.file_name().is_some_and(|n| n == "tests.rs");
+            for line in fs::read_to_string(&path).unwrap().lines() {
+                if line.trim() == "#[cfg(test)]" {
+                    in_tests = true;
+                }
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                for (at, _) in line.match_indices("crate::") {
+                    let rest = &line[at + "crate::".len()..];
+                    let module: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    // `crate::Item`, `crate::{..}`, `crate::ItemKind::C2pa`: the crate
+                    // root's re-exports. Only a lower-case name is a module.
+                    if !rest[module.len()..].starts_with("::")
+                        || !module.starts_with(|c: char| c.is_ascii_lowercase())
+                    {
+                        continue;
+                    }
+                    assert!(
+                        PUBLIC_MODULES.contains(&module.as_str()),
+                        "{rel}: reaches into crate::{module}: {line}"
+                    );
+                    assert!(
+                        in_tests || !["io", "task", "execute", "plan"].contains(&module.as_str()),
+                        "{rel}: production handler bypasses container_api: {line}"
+                    );
+                    if module == "containers" {
+                        let own = format!("containers::{name}::");
+                        assert!(
+                            rest.starts_with(&own),
+                            "{rel}: uses another container: {line}"
+                        );
+                    }
+                }
             }
         }
     }
-    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
 }

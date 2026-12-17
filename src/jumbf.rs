@@ -15,20 +15,30 @@
 //!
 //! Just enough to split a superbox's children: boxes are `LBox TBox [XLBox]`, and a
 //! superbox (`jumb`) starts with a description box (`jumd`, whose first 16 bytes
-//! are the superbox type) followed by its children. This module attaches no
-//! meaning to any type or label.
+//! are the superbox type) followed by its children. Apart from naming the C2PA
+//! manifest store's type, so a container that carries JUMBF of any type can tell
+//! a store from other JUMBF ([`item_info`]), this module attaches no meaning to
+//! any type or label.
 //!
 //! [`addition_to`] and [`extend`] convert between a store and the original-plus-update
-//! pair ISO BMFF keeps; [`Structure::store`](crate::Structure::store) uses them.
+//! pair ISO BMFF keeps; [`Structure::c2pa_store`](crate::Structure::c2pa_store) uses
+//! them.
+
+use std::ops::Range;
 
 use crate::error::{Error, Result};
-use std::ops::Range;
 
 /// Most children looked at in one superbox.
 const MAX_CHILDREN: usize = 1 << 16;
 
 const JUMB: [u8; 4] = *b"jumb";
 const JUMD: [u8; 4] = *b"jumd";
+
+/// The superbox type of a C2PA manifest store (C2PA 11.1.4.2): `c2pa` followed
+/// by the ISO/IEC 19566-5 common suffix.
+pub const C2PA_STORE_TYPE: [u8; 16] = [
+    0x63, 0x32, 0x70, 0x61, 0x00, 0x11, 0x00, 0x10, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+];
 
 /// The 16-byte type of the JUMBF superbox at the start of `b`, from its description
 /// box: `LBox "jumb" LBox "jumd" type[16]`. `None` if `b` is shorter than 32 bytes
@@ -40,6 +50,35 @@ pub fn superbox_type(b: &[u8]) -> Option<[u8; 16]> {
     let mut uuid = [0u8; 16];
     uuid.copy_from_slice(&b[16..32]);
     Some(uuid)
+}
+
+/// The item a container that carries JUMBF of any type (JPEG APP11, JPEG XL
+/// `jumb`) declares for a superbox of type `jumbf_type`: a
+/// [C2PA store](crate::ItemKind::C2pa) for [`C2PA_STORE_TYPE`], otherwise
+/// [other](crate::ItemKind::Other) JUMBF. The type is recorded either way.
+pub fn item_info(jumbf_type: Option<[u8; 16]>) -> crate::item::ItemInfo {
+    let info = if jumbf_type == Some(C2PA_STORE_TYPE) {
+        crate::item::ItemInfo::c2pa()
+    } else {
+        crate::item::ItemInfo::new(crate::ItemKind::Other, crate::Encoding::Jumbf)
+    };
+    info.jumbf_type(jumbf_type)
+}
+
+/// [`superbox_type`] of the `len` stored bytes at `offset`, reading at most 32 of
+/// them. For a handler recording an item's type while it parses, as
+/// [`ItemInfo::jumbf_type`](crate::container_api::ItemInfo::jumbf_type) asks.
+pub async fn superbox_type_at(
+    io: &mut crate::io::Io,
+    offset: u64,
+    len: u64,
+) -> Result<Option<[u8; 16]>> {
+    if len < 32 {
+        return Ok(None);
+    }
+    let mut head = [0u8; 32];
+    io.read_at(offset, &mut head).await?;
+    Ok(superbox_type(&head))
 }
 
 fn bad(reason: &str) -> Error {
@@ -176,6 +215,19 @@ pub fn extend(frozen: &[u8], addition: &[u8]) -> Result<Vec<u8>> {
     Ok(superbox(&frozen[f.description], children))
 }
 
+/// The store a reader sees when `later` is the store of a later revision than
+/// `earlier`. A `later` that already holds all of `earlier`'s manifests, byte for
+/// byte, is a whole store and stands alone; otherwise it holds only the manifests
+/// that revision added, and follows `earlier`. If the two cannot be combined (not
+/// JUMBF, or different superbox types), the later store stands alone, as it did
+/// before a reader looked at earlier revisions.
+pub(crate) fn combine_revisions(earlier: &[u8], later: &[u8]) -> Result<Vec<u8>> {
+    if earlier == later || matches!(addition_to(earlier, later), Ok(Some(_))) {
+        return Ok(later.to_vec());
+    }
+    Ok(extend(earlier, later).unwrap_or_else(|_| later.to_vec()))
+}
+
 /// A `jumb` box around `description` and `children`, using an extended length only
 /// when the size needs one.
 fn superbox<'a>(description: &[u8], children: impl Iterator<Item = &'a [u8]> + Clone) -> Vec<u8> {
@@ -289,8 +341,26 @@ mod tests {
         // A corrupted byte anywhere must give an error or a result, never a panic.
         for i in 0..longer.len() {
             let mut c = longer.clone();
-            c[i] ^= 0xFF;
+            c[i] ^= 0xff;
             let _ = addition_to(&store, &c);
         }
+    }
+
+    #[test]
+    fn a_later_revision_is_a_whole_store_or_an_addition() {
+        let (m1, m2, m3) = (manifest(b"1"), manifest(b"2"), manifest(b"3"));
+        let earlier = superbox(&STORE, &[m1.clone(), m2.clone()]);
+        // One written whole, holding the earlier manifests, or repeating them
+        // exactly, stands alone.
+        let whole = superbox(&STORE, &[m1.clone(), m2.clone(), m3.clone()]);
+        assert_eq!(combine_revisions(&earlier, &whole).unwrap(), whole);
+        assert_eq!(combine_revisions(&earlier, &earlier).unwrap(), earlier);
+        // One that holds only what a revision added follows the earlier store.
+        let added = superbox(&STORE, std::slice::from_ref(&m3));
+        assert_eq!(combine_revisions(&earlier, &added).unwrap(), whole);
+        // Stores that cannot be combined leave the later one.
+        let other = superbox(&OTHER, std::slice::from_ref(&m3));
+        assert_eq!(combine_revisions(&earlier, &other).unwrap(), other);
+        assert_eq!(combine_revisions(b"first", b"second").unwrap(), b"second");
     }
 }

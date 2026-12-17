@@ -1,8 +1,15 @@
-/* Application ABI v1. See asset-io-c/README.md for ownership, callbacks and JSON schemas.
- * No Rust handler/plugin ABI is defined.
- * All handles and buffers must be released by asset_io_free in the originating library.
- */
+// Copyright 2025 Adobe. All rights reserved.
+// This file is licensed to you under the Apache License,
+// Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0)
+// or the MIT license (http://opensource.org/licenses/MIT),
+// at your option.
 
+// Unless required by applicable law or agreed to in writing,
+// this software is distributed on an "AS IS" BASIS, WITHOUT
+// WARRANTIES OR REPRESENTATIONS OF ANY KIND, either express or
+// implied. See the LICENSE-MIT and LICENSE-APACHE files for the
+// specific language governing permissions and limitations under
+// each license.
 
 #ifndef ASSET_IO_H
 #define ASSET_IO_H
@@ -14,6 +21,48 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#if defined(ASSET_IO_STATIC) || (defined(ASSET_IO_DYNAMIC_LOADING) && ASSET_IO_DYNAMIC_LOADING)
+    #define ASSET_IO_API
+#elif defined(_WIN32) || defined(_WIN64)
+    #if defined(ASSET_IO_BUILDING_DLL) && ASSET_IO_BUILDING_DLL
+        #if defined(__GNUC__) && __GNUC__
+            #define ASSET_IO_API __attribute__((dllexport))
+        #else
+            #define ASSET_IO_API __declspec(dllexport)
+        #endif
+    #else
+        #if defined(__GNUC__) && __GNUC__
+            #define ASSET_IO_API __attribute__((dllimport))
+        #else
+            #define ASSET_IO_API __declspec(dllimport)
+        #endif
+    #endif
+#elif defined(__GNUC__) || defined(__clang__)
+    #define ASSET_IO_API __attribute__((visibility("default")))
+#else
+    #define ASSET_IO_API
+#endif
+
+
+/**
+ * `asset_io_op_step`: supply source bytes (see `asset_io_op_read_request`).
+ */
+#define ASSET_IO_EVENT_READ 1
+
+/**
+ * `asset_io_op_step`: consume output bytes (see `asset_io_op_write_data`).
+ */
+#define ASSET_IO_EVENT_WRITE 2
+
+/**
+ * `asset_io_op_step`: no I/O needed; step again when convenient.
+ */
+#define ASSET_IO_EVENT_YIELD 3
+
+/**
+ * `asset_io_op_step`: finished; take the result, if any.
+ */
+#define ASSET_IO_EVENT_DONE 4
 
 /**
  * Opaque parsed asset, retaining its source.
@@ -26,6 +75,12 @@ typedef struct AssetIoAsset AssetIoAsset;
 typedef struct AssetIoBuffer AssetIoBuffer;
 
 /**
+ * Opaque caller-driven operation: parsing, reading, planning, writing or
+ * patching, with every byte of I/O done by the caller (see README).
+ */
+typedef struct AssetIoOp AssetIoOp;
+
+/**
  * Opaque registry of formats compiled into this library.
  */
 typedef struct AssetIoRegistry AssetIoRegistry;
@@ -36,7 +91,8 @@ typedef struct AssetIoRegistry AssetIoRegistry;
 typedef struct AssetIoStructure AssetIoStructure;
 
 /**
- * Opaque update builder. Defaults to keeping all metadata.
+ * Opaque update builder. Defaults to keeping all metadata. Operations share it
+ * until they finish planning; changing it meanwhile fails with `InUse`.
  */
 typedef struct AssetIoUpdates AssetIoUpdates;
 
@@ -64,22 +120,24 @@ extern "C" {
 /**
  * ABI version, independent of enabled format features.
  */
-uint32_t asset_io_abi_version(void);
+ASSET_IO_API extern uint32_t asset_io_abi_version(void);
 
 /**
  * Create a builtin registry (1), or an empty registry (0). Other values fail.
  */
-struct AssetIoRegistry *asset_io_registry_new(uint32_t builtin);
+ASSET_IO_API extern struct AssetIoRegistry *asset_io_registry_new(uint32_t builtin);
 
 /**
  * Sorted JSON array of supported format strings (extensions, MIME types, aliases).
  */
+ASSET_IO_API extern
 struct AssetIoBuffer *asset_io_registry_formats(struct AssetIoRegistry *registry);
 
 /**
  * Copy input bytes and parse. NULL format detects; otherwise UTF-8 extension/MIME.
  * NULL data is allowed only when len is zero.
  */
+ASSET_IO_API extern
 struct AssetIoAsset *asset_io_parse_memory(struct AssetIoRegistry *registry,
                                            const char *format,
                                            const uint8_t *data,
@@ -88,6 +146,7 @@ struct AssetIoAsset *asset_io_parse_memory(struct AssetIoRegistry *registry,
 /**
  * Parse without copying the whole input. Callback/context must outlive the asset.
  */
+ASSET_IO_API extern
 struct AssetIoAsset *asset_io_parse_source(struct AssetIoRegistry *registry,
                                            const char *format,
                                            uint64_t size,
@@ -97,16 +156,18 @@ struct AssetIoAsset *asset_io_parse_source(struct AssetIoRegistry *registry,
 /**
  * Obtain an owned structure snapshot. It survives freeing the asset.
  */
-struct AssetIoStructure *asset_io_asset_structure(struct AssetIoAsset *asset);
+ASSET_IO_API extern struct AssetIoStructure *asset_io_asset_structure(struct AssetIoAsset *asset);
 
 /**
  * Lossless schema-v1 JSON inspection (see README); binary names/UUIDs are byte arrays.
  */
+ASSET_IO_API extern
 struct AssetIoBuffer *asset_io_structure_json(struct AssetIoStructure *structure);
 
 /**
  * Read a source range into an owned buffer, subject to the core's in-memory read limit.
  */
+ASSET_IO_API extern
 struct AssetIoBuffer *asset_io_read_range(struct AssetIoAsset *asset,
                                           uint64_t offset,
                                           uint64_t len);
@@ -115,34 +176,44 @@ struct AssetIoBuffer *asset_io_read_range(struct AssetIoAsset *asset,
  * Stream every source byte once through the tagged callback, with bounded memory.
  * role: 0=header, 1=payload, 2=trailer. Nonzero callback results stop the read.
  */
-int32_t asset_io_read_stream(struct AssetIoAsset *asset, AssetIoChunk chunk, void *context);
+ASSET_IO_API extern
+int32_t asset_io_read_stream(struct AssetIoAsset *asset,
+                             AssetIoChunk chunk,
+                             void *context);
 
 /**
  * Extract an item by declaration-order index. decoded=0: the stored bytes (extents
  * concatenated, what a hash covers); 1: the content, with the item's transfer
  * encoding (base64, Flate) undone.
  */
+ASSET_IO_API extern
 struct AssetIoBuffer *asset_io_item_bytes(struct AssetIoAsset *asset,
                                           size_t index,
                                           uint32_t decoded);
 
 /**
- * Extract XMP (kind=1) or logical JUMBF store (kind=2).
+ * Extract XMP (kind=1) or the logical C2PA manifest store (kind=2).
  * Absence is a NotFound error, not an empty buffer; ambiguity remains an error.
  */
-struct AssetIoBuffer *asset_io_metadata_bytes(struct AssetIoAsset *asset, uint32_t kind);
+ASSET_IO_API extern
+struct AssetIoBuffer *asset_io_metadata_bytes(struct AssetIoAsset *asset,
+                                              uint32_t kind);
 
 /**
- * Read a JUMBF item's type as 16 bytes; error if not known/a superbox.
+ * A JUMBF item's superbox type as 16 bytes, as the container recorded it while
+ * parsing; NotFound if it did not (see `Item::jumbf_type`).
  */
-struct AssetIoBuffer *asset_io_item_jumbf_type(struct AssetIoAsset *asset, size_t index);
+ASSET_IO_API extern
+struct AssetIoBuffer *asset_io_item_jumbf_type(struct AssetIoAsset *asset,
+                                               size_t index);
 
-struct AssetIoUpdates *asset_io_updates_new(void);
+ASSET_IO_API extern struct AssetIoUpdates *asset_io_updates_new(void);
 
 /**
- * kind: 1=XMP, 2=JUMBF. action: 0=keep, 1=set, 2=remove.
- * Data is copied for set; ignored otherwise. JUMBF set automatically scopes to its superbox type.
+ * kind: 1=XMP, 2=C2PA manifest store. action: 0=keep, 1=set, 2=remove.
+ * Data is copied for set; ignored otherwise. Other JUMBF is never changed.
  */
+ASSET_IO_API extern
 int32_t asset_io_updates_metadata(struct AssetIoUpdates *updates,
                                   uint32_t kind,
                                   uint32_t action,
@@ -150,30 +221,26 @@ int32_t asset_io_updates_metadata(struct AssetIoUpdates *updates,
                                   size_t len);
 
 /**
- * Remove only JUMBF of the supplied 16-byte type. len must equal 16.
- */
-int32_t asset_io_updates_remove_jumbf_type(struct AssetIoUpdates *updates,
-                                           const uint8_t *uuid,
-                                           size_t len);
-
-/**
  * Apply remove-all semantics including container-specific metadata defaults.
  */
-int32_t asset_io_updates_remove_all(struct AssetIoUpdates *updates);
+ASSET_IO_API extern int32_t asset_io_updates_remove_all(struct AssetIoUpdates *updates);
 
 /**
- * Mark the currently set JUMBF as an update manifest (core BMFF semantics).
+ * Mark the currently set C2PA store as an update manifest (core BMFF semantics).
  */
-int32_t asset_io_updates_as_update(struct AssetIoUpdates *updates);
+ASSET_IO_API extern int32_t asset_io_updates_as_update(struct AssetIoUpdates *updates);
 
 /**
  * Inspect planned OUTPUT geometry without writing or retaining borrowed plan steps.
  */
-struct AssetIoStructure *asset_io_plan(struct AssetIoAsset *asset, struct AssetIoUpdates *updates);
+ASSET_IO_API extern
+struct AssetIoStructure *asset_io_plan(struct AssetIoAsset *asset,
+                                       struct AssetIoUpdates *updates);
 
 /**
  * Write the entire updated asset into a new owned buffer.
  */
+ASSET_IO_API extern
 struct AssetIoBuffer *asset_io_write_memory(struct AssetIoAsset *asset,
                                             struct AssetIoUpdates *updates);
 
@@ -181,26 +248,150 @@ struct AssetIoBuffer *asset_io_write_memory(struct AssetIoAsset *asset,
  * Stream output once through the tagged callback. No output-sized allocation.
  * role: 0=header, 1=payload, 2=trailer. On failure output may be partial.
  */
+ASSET_IO_API extern
 int32_t asset_io_write_stream(struct AssetIoAsset *asset,
                               struct AssetIoUpdates *updates,
                               AssetIoChunk chunk,
                               void *context);
 
 /**
+ * Parse a source of `size` bytes, with every read done by the caller. NULL
+ * format detects. Result: `asset_io_op_take_structure`.
+ */
+ASSET_IO_API extern
+struct AssetIoOp *asset_io_op_parse(struct AssetIoRegistry *registry,
+                                    const char *format,
+                                    uint64_t size);
+
+/**
+ * Read an item by declaration-order index; decoded as for `asset_io_item_bytes`.
+ * Result: `asset_io_op_take_buffer`.
+ */
+ASSET_IO_API extern
+struct AssetIoOp *asset_io_op_item_bytes(struct AssetIoStructure *structure,
+                                         size_t index,
+                                         uint32_t decoded);
+
+/**
+ * Read the logical C2PA manifest store, as `asset_io_metadata_bytes` kind 2.
+ * Result: `asset_io_op_take_buffer` (NotFound when absent).
+ */
+ASSET_IO_API extern struct AssetIoOp *asset_io_op_c2pa_store(struct AssetIoStructure *structure);
+
+/**
+ * Plan the output of `updates`, reading the source as needed.
+ * Result: `asset_io_op_take_structure` (the planned output).
+ */
+ASSET_IO_API extern
+struct AssetIoOp *asset_io_op_plan(struct AssetIoStructure *structure,
+                                   struct AssetIoUpdates *updates);
+
+/**
+ * Write the asset with `updates` applied: READ events ask for source bytes,
+ * WRITE events give the output in order from offset 0, tagged with its segment
+ * and role. Result: `asset_io_op_take_structure` (the output).
+ */
+ASSET_IO_API extern
+struct AssetIoOp *asset_io_op_write(struct AssetIoStructure *structure,
+                                    struct AssetIoUpdates *updates);
+
+/**
+ * Fill the C2PA store's placeholder in place with the whole `store` (copied):
+ * READ events ask for bytes of the asset, WRITE events give bytes to write at
+ * absolute offsets of the same asset, tagged with the segment and role of
+ * their first byte. Fails, before any WRITE, if the store does not fit
+ * exactly. No result.
+ */
+ASSET_IO_API extern
+struct AssetIoOp *asset_io_op_patch_c2pa(struct AssetIoStructure *structure,
+                                         const uint8_t *store,
+                                         size_t len);
+
+/**
+ * Advance an operation. Returns an ASSET_IO_EVENT_* value, or -1 on error.
+ * Errors are final, except stepping with a read still pending.
+ */
+ASSET_IO_API extern int32_t asset_io_op_step(struct AssetIoOp *op);
+
+/**
+ * The pending read: offset, fewest bytes the operation can go on with, and most
+ * it wants. Output pointers may be NULL.
+ */
+ASSET_IO_API extern
+int32_t asset_io_op_read_request(struct AssetIoOp *op,
+                                 uint64_t *offset,
+                                 size_t *min_len,
+                                 size_t *max_len);
+
+/**
+ * Borrow the pending read's buffer, `*capacity` bytes, to fill in place, then
+ * call `asset_io_op_read_commit`. The library owns it; call this once per read.
+ * Valid until the commit, the next step, or freeing the operation.
+ */
+ASSET_IO_API extern uint8_t *asset_io_op_read_buffer(struct AssetIoOp *op, size_t *capacity);
+
+/**
+ * Complete the pending read with the first `len` bytes of its buffer. Fewer
+ * than the minimum is an unexpected end of the source.
+ */
+ASSET_IO_API extern int32_t asset_io_op_read_commit(struct AssetIoOp *op, size_t len);
+
+/**
+ * Complete the pending read by copying `len` bytes from `data`.
+ */
+ASSET_IO_API extern
+int32_t asset_io_op_read_supply(struct AssetIoOp *op,
+                                const uint8_t *data,
+                                size_t len);
+
+/**
+ * End the operation with a host I/O failure: a read or write the caller could
+ * not do. `message` is NUL-terminated UTF-8 and is copied. Later steps and
+ * takes fail with an `Io` error carrying it. Fails if the operation has
+ * already finished or failed.
+ */
+ASSET_IO_API extern int32_t asset_io_op_fail(struct AssetIoOp *op, const char *message);
+
+/**
+ * The current WRITE event's bytes, borrowed until the next step: `*len` bytes
+ * at absolute `*offset`, in segment `*segment` with `*role` (0=header,
+ * 1=payload, 2=trailer; all ones if unknown). Output pointers other than
+ * `len` may be NULL.
+ */
+ASSET_IO_API extern
+const uint8_t *asset_io_op_write_data(struct AssetIoOp *op,
+                                      size_t *len,
+                                      uint64_t *offset,
+                                      size_t *segment,
+                                      uint32_t *role);
+
+/**
+ * Take a finished parse, plan or write's structure, once.
+ */
+ASSET_IO_API extern struct AssetIoStructure *asset_io_op_take_structure(struct AssetIoOp *op);
+
+/**
+ * Take a finished read's bytes, once. NotFound if the metadata is absent.
+ */
+ASSET_IO_API extern struct AssetIoBuffer *asset_io_op_take_buffer(struct AssetIoOp *op);
+
+/**
  * Borrow buffer storage until free. out_len is required and zeroed on handle failure.
  * A successful empty buffer has a non-NULL pointer and length zero.
  */
-const uint8_t *asset_io_buffer_data(struct AssetIoBuffer *buffer, size_t *out_len);
+ASSET_IO_API extern
+const uint8_t *asset_io_buffer_data(struct AssetIoBuffer *buffer,
+                                    size_t *out_len);
 
 /**
  * Copy thread-local last error to owned UTF-8 bytes; NULL if none. Does not clear it.
  */
-struct AssetIoBuffer *asset_io_last_error(void);
+ASSET_IO_API extern struct AssetIoBuffer *asset_io_last_error(void);
 
 /**
  * Release any handle/buffer created by THIS library. NULL succeeds; invalid/double free fails.
  */
-int32_t asset_io_free(void *handle);
+ASSET_IO_API extern int32_t asset_io_free(void *handle);
 
 #ifdef __cplusplus
 }  // extern "C"

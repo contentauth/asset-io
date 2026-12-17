@@ -6,11 +6,13 @@
 
 #![cfg(feature = "bmff")]
 
-use asset_io::containers::bmff::{self, fragment_layout, BmffUpdates};
-use asset_io::{
-    ByteRange, Error, HandlerRegistry, ItemKind, NullSink, Progress, Structure, Task, Updates,
-};
 use std::io::Cursor;
+
+use asset_io::{
+    containers::bmff::{self, fragment_layout, BmffUpdates},
+    task::{Progress, Task},
+    ByteRange, Error, HandlerRegistry, ItemKind, NullSink, Structure, Updates,
+};
 
 fn boxed(ty: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
@@ -30,9 +32,7 @@ fn type_box(ty: &[u8; 4]) -> Vec<u8> {
 }
 
 fn xmp(data: &[u8]) -> Vec<u8> {
-    HandlerRegistry::builtin()
-        .compose("mp4", ItemKind::Xmp, data)
-        .unwrap()
+    bmff::handler().compose(ItemKind::Xmp, data).unwrap()
 }
 
 fn moof(base: Option<u64>, offset: i32, saio: Option<(u8, u64)>) -> Vec<u8> {
@@ -81,9 +81,7 @@ fn media_segment(prefix: &[u8]) -> Vec<u8> {
 }
 
 fn parse(data: &[u8]) -> Structure {
-    HandlerRegistry::builtin()
-        .parse_detect(&mut Cursor::new(data))
-        .unwrap()
+    Structure::parse(&HandlerRegistry::builtin(), &mut Cursor::new(data), None).unwrap()
 }
 
 fn drive<T>(mut task: Task<'_, T>, source: &[u8]) -> T {
@@ -97,6 +95,7 @@ fn drive<T>(mut task: Task<'_, T>, source: &[u8]) -> T {
                 buffer.extend_from_slice(&source[start..end]);
             }
             Progress::Done(result) => return result,
+            Progress::Yield => {}
             _ => unreachable!(),
         }
     }
@@ -165,7 +164,7 @@ fn recognizes_and_roundtrips_init_and_media_streams() {
         layout.prefix(),
         Some(ByteRange::new(0, init.len() as u64).unwrap())
     );
-    let (signed_init, _) = rewrite(&init, &Updates::new().set_jumbf(b"INIT".to_vec()));
+    let (signed_init, _) = rewrite(&init, &Updates::new().set_c2pa(b"INIT".to_vec()));
     assert!(fragment_layout(&parse(&signed_init))
         .unwrap()
         .fragments()
@@ -180,16 +179,22 @@ fn recognizes_and_roundtrips_init_and_media_streams() {
         full(b"prft", 1, 0, &[0; 20]),
     ] {
         let data = media_segment(&prefix);
-        let detected = drive(registry.parse_detect_task(data.len() as u64), &data);
+        let detected = drive(
+            Structure::parse_task(&registry, data.len() as u64, None),
+            &data,
+        );
         assert_eq!(detected.media_type(), "video/iso.segment");
         let layout = fragment_layout(&detected).unwrap();
         assert_eq!(layout.fragments().len(), 1);
         assert_eq!(layout.fragments()[0].range().offset(), prefix.len() as u64);
         let updates = Updates::new()
-            .set_jumbf(b"STORE".to_vec())
+            .set_c2pa(b"STORE".to_vec())
             .set_xmp(b"XMP".to_vec());
         let (output, written) = rewrite(&data, &updates);
-        let item = written.item(ItemKind::Jumbf).unwrap().unwrap();
+        if prefix.get(4..8) == Some(b"styp") {
+            assert!(output.starts_with(&prefix));
+        }
+        let item = written.item(ItemKind::C2pa).unwrap().unwrap();
         assert_eq!(
             written.read_item(&mut Cursor::new(&output), item).unwrap(),
             b"STORE"
@@ -204,7 +209,7 @@ fn recognizes_and_roundtrips_init_and_media_streams() {
         let (removed, _) = rewrite(&output, &Updates::remove_all());
         assert_eq!(removed, data);
         asset_io::testing::Conformance::new(bmff::handler())
-            .jumbf(Some(b"STORE".to_vec()))
+            .c2pa(Some(b"STORE".to_vec()))
             .mutations(false)
             .check("DASH media segment", &data);
     }
@@ -247,7 +252,7 @@ fn internal_fragments_and_each_random_access_entry_follow_the_write() {
         assert_eq!(original.prefix().unwrap().len(), init.len() as u64);
         assert_eq!(original.fragments()[0].range().len(), fragment.len() as u64);
         assert_eq!(original.fragments()[1].range().end(), source.len() as u64);
-        let (output, written) = rewrite(&source, &Updates::new().set_jumbf(b"STORE".to_vec()));
+        let (output, written) = rewrite(&source, &Updates::new().set_c2pa(b"STORE".to_vec()));
         let layout = fragment_layout(&written).unwrap();
         let width = if version == 0 { 4 } else { 8 };
         let entry_start = 12 + width;
@@ -321,7 +326,7 @@ fn indexes_runs_and_auxiliary_offsets_survive_nonuniform_growth_and_shrinkage() 
             for updates in [
                 Updates::new()
                     .set_xmp(vec![b'X'; 200])
-                    .set_jumbf(b"STORE".to_vec()),
+                    .set_c2pa(b"STORE".to_vec()),
                 Updates::new().remove_xmp(),
             ] {
                 let (output, written) = rewrite(&source, &updates);
@@ -407,12 +412,12 @@ fn standalone_open_ended_media_can_take_merkle_boxes() {
     let (output, written) = rewrite(
         &source,
         &Updates::new()
-            .set_jumbf(b"STORE".to_vec())
+            .set_c2pa(b"STORE".to_vec())
             .set_merkle(vec![b"PROOF".to_vec()]),
     );
     assert_eq!(
         written
-            .items_labelled(ItemKind::Other, bmff::MERKLE)
+            .items_labelled(ItemKind::Other, asset_io::labels::MERKLE)
             .count(),
         1
     );
@@ -455,7 +460,7 @@ fn malformed_fragment_offsets_fail_before_writing() {
         assert!(structure
             .write_plan(
                 &mut Cursor::new(&source),
-                &Updates::new().set_jumbf(b"STORE".to_vec())
+                &Updates::new().set_c2pa(b"STORE".to_vec())
             )
             .is_err());
     }
@@ -469,7 +474,7 @@ fn malformed_fragment_offsets_fail_before_writing() {
         assert!(structure
             .write_plan(
                 &mut Cursor::new(&source),
-                &Updates::new().set_jumbf(b"STORE".to_vec())
+                &Updates::new().set_c2pa(b"STORE".to_vec())
             )
             .is_err());
     }
@@ -498,9 +503,7 @@ fn inherited_data_bases_reject_nonuniform_relocation() {
 
 #[test]
 fn extended_uuid_prefixes_are_detected_and_can_be_removed() {
-    let metadata = HandlerRegistry::builtin()
-        .compose("m4s", ItemKind::Jumbf, b"STORE")
-        .unwrap();
+    let metadata = bmff::handler().compose(ItemKind::C2pa, b"STORE").unwrap();
     let mut extended = 1u32.to_be_bytes().to_vec();
     extended.extend(b"uuid");
     extended.extend((metadata.len() as u64 + 8).to_be_bytes());
@@ -508,7 +511,7 @@ fn extended_uuid_prefixes_are_detected_and_can_be_removed() {
     let segment = media_segment(&[]);
     let source = [extended, segment.clone()].concat();
     assert_eq!(parse(&source).media_type(), "video/iso.segment");
-    let (output, _) = rewrite(&source, &Updates::new().remove_jumbf());
+    let (output, _) = rewrite(&source, &Updates::new().remove_c2pa());
     assert_eq!(output, segment);
 }
 
@@ -532,7 +535,7 @@ fn ssix_ranges_allow_uniform_moves_but_reject_unresolved_size_changes() {
         fragment,
     ]
     .concat();
-    rewrite(&source, &Updates::new().set_jumbf(b"STORE".to_vec()));
+    rewrite(&source, &Updates::new().set_c2pa(b"STORE".to_vec()));
     assert!(matches!(
         parse(&source).write_plan(&mut Cursor::new(&source), &Updates::new().remove_xmp()),
         Err(Error::UnsupportedFeature(_))

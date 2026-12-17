@@ -24,8 +24,9 @@
 //! ([`Structure::read_content`](crate::Structure::read_content)). The helpers here
 //! are also what handlers use for the same wrappings elsewhere in a file.
 
-use crate::{Error, Result};
 use std::borrow::Cow;
+
+use crate::{Error, Result};
 
 /// Largest content a compressed item may decode to (64 MiB).
 pub const MAX_DECODED_LEN: usize = 64 * 1024 * 1024;
@@ -506,44 +507,10 @@ pub fn undo_png_predictor(mut data: Vec<u8>, columns: u32) -> Result<Vec<u8>> {
     Ok(data)
 }
 
-/// Compressors for tests elsewhere in the crate, which keep `flate2` here.
-#[cfg(all(test, feature = "flate"))]
-pub(crate) mod compress {
-    use flate2::write::{DeflateEncoder, ZlibEncoder};
-    use flate2::Compression;
-    use std::io::Write;
-
-    pub(crate) fn zlib(data: &[u8]) -> Vec<u8> {
-        let mut e = ZlibEncoder::new(Vec::new(), Compression::default());
-        e.write_all(data).unwrap();
-        e.finish().unwrap()
-    }
-
-    pub(crate) fn raw_deflate(data: &[u8]) -> Vec<u8> {
-        let mut e = DeflateEncoder::new(Vec::new(), Compression::default());
-        e.write_all(data).unwrap();
-        e.finish().unwrap()
-    }
-}
-
-#[cfg(test)]
-/// A Brotli stream holding `data` (at most 65536 bytes) in one uncompressed
-/// meta-block: WBITS 16, a header of 21 bits padded to 3 bytes, the data, then
-/// an empty last meta-block.
-pub(crate) fn brotli_stored(data: &[u8]) -> Vec<u8> {
-    let mlen = (data.len() - 1) as u32;
-    // bit 0 WBITS=0, bit 1 ISLAST=0, bits 2-3 MNIBBLES=0 (4), bits 4-19 MLEN-1,
-    // bit 20 ISUNCOMPRESSED=1.
-    let bits = (mlen << 4) | (1 << 20);
-    let mut out = bits.to_le_bytes()[..3].to_vec();
-    out.extend_from_slice(data);
-    out.push(0x03); // ISLAST=1, ISLASTEMPTY=1
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::brotli_stored;
 
     #[test]
     fn base64_round_trips_every_length() {
@@ -698,9 +665,11 @@ mod tests {
 
     #[cfg(feature = "flate")]
     mod flate {
-        use super::*;
-        use flate2::{write::ZlibEncoder, Compression};
         use std::io::Write;
+
+        use flate2::{write::ZlibEncoder, Compression};
+
+        use super::*;
 
         fn deflate(data: &[u8]) -> Vec<u8> {
             let mut e = ZlibEncoder::new(Vec::new(), Compression::default());

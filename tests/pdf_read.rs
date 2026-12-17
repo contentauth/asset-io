@@ -17,9 +17,10 @@
 #![cfg(feature = "pdf")]
 
 mod pdf_support;
+use std::io::{Cursor, Read, Seek, SeekFrom};
+
 use asset_io::{Error, HandlerRegistry, ItemKind, Segment, SegmentKind, TransferEncoding};
 use pdf_support::*;
-use std::io::{Cursor, Read, Seek, SeekFrom};
 
 #[test]
 fn detects_pdf_and_extracts_exact_payload_ranges() {
@@ -28,7 +29,9 @@ fn detects_pdf_and_extracts_exact_payload_ranges() {
     let mut asset = Asset::from_source(Cursor::new(pdf.bytes.clone())).unwrap();
     assert_eq!(asset.structure().media_type(), "application/pdf");
     assert_eq!(
-        HandlerRegistry::builtin().extension_for("application/pdf"),
+        HandlerRegistry::new()
+            .with_handler(asset_io::containers::pdf::PdfHandler)
+            .extension_for("application/pdf"),
         Some("pdf")
     );
     assert_eq!(asset.xmp().unwrap().as_deref(), Some(b"<xmp/>".as_slice()));
@@ -49,6 +52,168 @@ fn detects_pdf_and_extracts_exact_payload_ranges() {
         }
     }
     assert_eq!(end, pdf.bytes.len() as u64);
+}
+
+#[test]
+fn corrupt_or_truncated_flate_manifests_fail_instead_of_returning_partial_data() {
+    let payload: Vec<u8> = (0..4096u32).map(|i| (i * 31 % 251) as u8).collect();
+    let good = deflate(&payload);
+    let mut checksum = good.clone();
+    *checksum.last_mut().unwrap() ^= 1;
+    let mut trailing = good.clone();
+    trailing.extend_from_slice(b"junk");
+    let mut corrupt = good.clone();
+    corrupt[good.len() / 2] ^= 0xff;
+    for (name, stored) in [
+        ("truncated", good[..good.len() - 6].to_vec()),
+        ("no trailer", good[..good.len() - 4].to_vec()),
+        ("checksum", checksum),
+        ("trailing data", trailing),
+        ("corrupt", corrupt),
+    ] {
+        let mut pdf = metadata_pdf();
+        pdf.stream(
+            5,
+            &format!(
+                "/Type /EmbeddedFile /Length {} /Filter /FlateDecode",
+                stored.len()
+            ),
+            &stored,
+        );
+        pdf.finish("/Root 1 0 R");
+        let mut asset = Asset::from_source(Cursor::new(pdf.bytes)).unwrap();
+        assert!(
+            matches!(asset.jumbf(), Err(Error::InvalidFormat(_))),
+            "{name}"
+        );
+        assert_eq!(asset.xmp().unwrap().as_deref(), Some(b"<xmp/>".as_slice()));
+    }
+}
+
+#[test]
+fn flate_manifest_size_limit_is_bounded() {
+    let mut pdf = metadata_pdf();
+    let stored = deflate(&vec![0u8; 65 * 1024 * 1024]);
+    pdf.stream(
+        5,
+        &format!(
+            "/Type /EmbeddedFile /Length {} /Filter /FlateDecode",
+            stored.len()
+        ),
+        &stored,
+    );
+    pdf.finish("/Root 1 0 R");
+    let mut asset = Asset::from_source(Cursor::new(pdf.bytes)).unwrap();
+    assert!(matches!(asset.jumbf(), Err(Error::InvalidFormat(_))));
+}
+
+#[test]
+fn identity_crypt_metadata_is_unencoded() {
+    for filter in ["/Crypt", "[/Crypt]"] {
+        for parameters in [
+            "",
+            "/DecodeParms null",
+            "/DecodeParms << >>",
+            "/DecodeParms << /Name /Identity >>",
+            "/DecodeParms << /Type /CryptFilterDecodeParms >>",
+            "/DecodeParms << /Type /CryptFilterDecodeParms /Name /Identity >>",
+            "/DecodeParms [null]",
+            "/DecodeParms [<< /Name /Identity >>]",
+        ] {
+            let mut pdf = metadata_pdf();
+            for (id, dictionary, payload) in [
+                (2, "/Type /Metadata /Subtype /XML", b"<xmp/>".as_slice()),
+                (
+                    5,
+                    "/Type /EmbeddedFile /Subtype /application#2Fc2pa",
+                    b"manifest".as_slice(),
+                ),
+            ] {
+                pdf.stream(
+                    id,
+                    &format!(
+                        "{dictionary} /Length {} /Filter {filter} {parameters}",
+                        payload.len()
+                    ),
+                    payload,
+                );
+            }
+            pdf.finish("/Root 1 0 R");
+            let mut asset = Asset::from_source(Cursor::new(pdf.bytes.clone())).unwrap();
+            assert_eq!(asset.xmp().unwrap().as_deref(), Some(b"<xmp/>".as_slice()));
+            assert_eq!(
+                asset.jumbf().unwrap().as_deref(),
+                Some(b"manifest".as_slice())
+            );
+            for (kind, payload) in [
+                (ItemKind::Xmp, b"<xmp/>".as_slice()),
+                (ItemKind::C2pa, b"manifest".as_slice()),
+            ] {
+                let item = asset.structure.require_item(kind).unwrap();
+                assert_eq!(*item.transfer(), TransferEncoding::Identity);
+                assert_eq!(
+                    asset.structure.read_item(&mut asset.source, item).unwrap(),
+                    payload
+                );
+                assert_eq!(
+                    asset
+                        .structure
+                        .read_content(&mut asset.source, item)
+                        .unwrap(),
+                    payload
+                );
+            }
+            let mut output = Vec::new();
+            asset.write(&mut output, &asset_io::Updates::new()).unwrap();
+            assert_eq!(output, pdf.bytes);
+        }
+    }
+}
+
+#[test]
+fn crypt_filters_reject_encryption_and_malformed_parameters() {
+    for (extra, unsupported) in [
+        ("/DecodeParms << /Name /StdCF >>", true),
+        ("/DecodeParms [<< /Name /EncryptedFile >>]", true),
+        ("/DecodeParms << /Name (Identity) >>", false),
+        ("/DecodeParms << /Name 1 >>", false),
+        ("/DecodeParms << /Type /Other /Name /Identity >>", false),
+        ("/DecodeParms /Identity", false),
+    ] {
+        for (id, dictionary, payload) in [
+            (2, "/Type /Metadata /Subtype /XML", b"<xmp/>".as_slice()),
+            (5, "/Type /EmbeddedFile", b"manifest".as_slice()),
+        ] {
+            let mut pdf = metadata_pdf();
+            pdf.stream(
+                id,
+                &format!(
+                    "{dictionary} /Length {} /Filter /Crypt {extra}",
+                    payload.len()
+                ),
+                payload,
+            );
+            pdf.finish("/Root 1 0 R");
+            let error = parse_error(pdf.bytes);
+            if unsupported {
+                assert!(matches!(error, Error::UnsupportedFeature(_)), "{extra}");
+            } else {
+                assert!(matches!(error, Error::InvalidFormat(_)), "{extra}");
+            }
+        }
+    }
+}
+
+#[test]
+fn identity_crypt_seed_conforms() {
+    let bytes = include_bytes!("../fuzz/seeds/fuzz_parse/pdf_identity_crypt.pdf");
+    let mut asset = Asset::from_source(Cursor::new(bytes.as_slice())).unwrap();
+    assert_eq!(
+        asset.jumbf().unwrap().as_deref(),
+        Some(b"manifest".as_slice())
+    );
+    asset_io::testing::Conformance::new(std::sync::Arc::new(asset_io::containers::pdf::PdfHandler))
+        .check("PDF Identity Crypt", bytes);
 }
 
 #[test]
@@ -88,7 +253,7 @@ fn flate_metadata_is_decoded_only_on_request() {
     };
     for (kind, content) in [
         (ItemKind::Xmp, b"<compressed-xmp/>".as_slice()),
-        (ItemKind::Jumbf, b"compressed manifest".as_slice()),
+        (ItemKind::C2pa, b"compressed manifest".as_slice()),
     ] {
         let item = asset.structure.require_item(kind).unwrap();
         assert_eq!(*item.transfer(), flate);
@@ -543,14 +708,28 @@ fn accepts_crlf_and_binary_payload_with_fake_keywords() {
 
 #[test]
 fn rejects_unsupported_features_explicitly() {
-    for extra in ["/Encrypt 9 0 R", "/XRefStm 9"] {
+    // Encryption by a handler other than the standard one, or with a password.
+    for extra in [
+        "/Encrypt << /Filter /Adobe.PubSec /V 4 /R 4 >> /ID [<00> <00>]",
+        "/Encrypt << /Filter /Standard /V 3 /R 3 >> /ID [<00> <00>]",
+    ] {
         assert!(matches!(
             parse_error(document(b"<< /Type /Catalog >>", extra)),
             Error::UnsupportedFeature(_)
         ));
     }
+    // An encryption dictionary or cross-reference stream that is not there is malformed.
+    for extra in ["/Encrypt 9 0 R", "/XRefStm 9"] {
+        assert!(matches!(
+            parse_error(document(b"<< /Type /Catalog >>", extra)),
+            Error::InvalidFormat(_)
+        ));
+    }
     for extra in [
         "/Filter [/ASCII85Decode]",
+        "/Filter [/FlateDecode /FlateDecode]",
+        "/Filter [/FlateDecode /Crypt]",
+        "/Filter [/Crypt /FlateDecode] /DecodeParms [null null]",
         "/F (remote.pdf)",
         "/Filter /FlateDecode /DecodeParms << /Predictor 2 >>",
     ] {
@@ -566,6 +745,14 @@ fn rejects_unsupported_features_explicitly() {
             Error::UnsupportedFeature(_)
         ));
     }
+    let mut pdf = metadata_pdf();
+    pdf.stream(
+        2,
+        "/Type /Metadata /Subtype /XML /Length 6 /Filter [/FlateDecode] /DecodeParms [null null]",
+        b"<xmp/>",
+    );
+    pdf.finish("/Root 1 0 R");
+    assert!(matches!(parse_error(pdf.bytes), Error::InvalidFormat(_)));
     let bytes = b"%PDF-1.7\n1 0 obj\n<< /Type /XRef >>\nendobj\nstartxref\n9\n%%EOF\n".to_vec();
     assert!(matches!(parse_error(bytes), Error::InvalidFormat(_)));
 }
@@ -829,7 +1016,12 @@ fn mmap_exposes_borrowed_metadata_bytes() {
     // This test owns the file and does not modify it while mapped.
     let file = std::fs::File::open(&path).unwrap();
     let mapped = unsafe { asset_io::MappedFile::map(&file) }.unwrap();
-    let structure = mapped.parse_detect(&HandlerRegistry::builtin()).unwrap();
+    let structure = mapped
+        .parse(
+            &HandlerRegistry::new().with_handler(asset_io::containers::pdf::PdfHandler),
+            None,
+        )
+        .unwrap();
     let xmp = structure.require_item(ItemKind::Xmp).unwrap();
     assert_eq!(
         &*structure.slice_item(mapped.as_bytes(), xmp).unwrap(),
@@ -965,6 +1157,7 @@ fn a_sink_that_skips_the_store_sees_exactly_the_rest() {
         fn wants(&self, segment: &Segment, role: Role) -> bool {
             !(segment.range().contains(&self.1) && role == Role::Payload)
         }
+
         fn chunk(&mut self, chunk: Chunk<'_>) -> asset_io::Result<()> {
             self.0.extend_from_slice(chunk.data);
             Ok(())
@@ -976,7 +1169,7 @@ fn a_sink_that_skips_the_store_sees_exactly_the_rest() {
     let mut asset = Asset::from_source(Cursor::new(pdf.bytes.clone())).unwrap();
     let store = asset
         .structure()
-        .require_item(ItemKind::Jumbf)
+        .require_item(ItemKind::C2pa)
         .unwrap()
         .extents()
         .next()
@@ -989,4 +1182,258 @@ fn a_sink_that_skips_the_store_sees_exactly_the_rest() {
     let mut sink = SkipStore(Vec::new(), store);
     asset.structure.read(&mut asset.source, &mut sink).unwrap();
     assert_eq!(sink.0, expected);
+}
+
+/// A hybrid-reference file: the catalog is in an object stream that only the
+/// `XRefStm` cross-reference stream lists. The classic table marks it free, as
+/// hybrid files do so that older readers pass it over.
+fn hybrid_pdf(stream_rows: &[u8], index: &str, xref_stm: bool) -> Vec<u8> {
+    let mut pdf = Pdf::new();
+    pdf.stream(2, "/Type /Metadata /Subtype /XML /Length 6", b"<xmp/>");
+    let header = b"1 0 ";
+    let mut objects = header.to_vec();
+    objects.extend_from_slice(b"<< /Type /Catalog /Metadata 2 0 R >>");
+    pdf.stream(
+        3,
+        &format!(
+            "/Type /ObjStm /N 1 /First {} /Length {}",
+            header.len(),
+            objects.len()
+        ),
+        &objects,
+    );
+    let offset = pdf.bytes.len();
+    pdf.stream(
+        4,
+        &format!(
+            "/Type /XRef /Size 5 /W [1 4 2] /Index [{index}] /Length {}",
+            stream_rows.len()
+        ),
+        stream_rows,
+    );
+    pdf.entries.insert(1, (0, 0, false));
+    let extra = if xref_stm {
+        format!("/Root 1 0 R /XRefStm {offset}")
+    } else {
+        "/Root 1 0 R".to_string()
+    };
+    pdf.finish(&extra);
+    pdf.bytes
+}
+
+#[test]
+fn hybrid_reference_files_find_objects_only_their_stream_lists() {
+    // Object 1 is at index 0 of object stream 3.
+    let catalog = [2, 0, 0, 0, 3, 0, 0];
+    let bytes = hybrid_pdf(&catalog, "1 1", true);
+    let mut asset = Asset::from_source(Cursor::new(bytes.clone())).unwrap();
+    assert_eq!(asset.xmp().unwrap().as_deref(), Some(b"<xmp/>".as_slice()));
+
+    // Without the stream, the catalog is a free object.
+    assert!(matches!(
+        parse_error(hybrid_pdf(&catalog, "1 1", false)),
+        Error::InvalidFormat(_)
+    ));
+
+    // An object the table has in use is found there, whatever the stream says.
+    let mut rows = catalog.to_vec();
+    rows.extend_from_slice(&[2, 0, 0, 0, 3, 0, 9]);
+    let mut asset = Asset::from_source(Cursor::new(hybrid_pdf(&rows, "1 2", true))).unwrap();
+    assert_eq!(asset.xmp().unwrap().as_deref(), Some(b"<xmp/>".as_slice()));
+
+    // An appended revision reads back, and its trailer does not claim the stream.
+    let source = asset_io::Asset::open(Cursor::new(&bytes), Some("pdf")).unwrap();
+    let mut output = Vec::new();
+    source
+        .write(
+            &mut output,
+            &asset_io::Updates::new().set_xmp(b"<new/>".to_vec()),
+            &mut asset_io::NullSink,
+        )
+        .unwrap();
+    assert!(!output[bytes.len()..]
+        .windows(8)
+        .any(|window| window == b"/XRefStm"));
+    let written = asset_io::Asset::open(Cursor::new(&output), Some("pdf")).unwrap();
+    assert_eq!(
+        written.xmp().unwrap().as_deref(),
+        Some(b"<new/>".as_slice())
+    );
+}
+
+// The encrypted fixtures are made by pypdf (tests/fixtures/make_pdf_encrypted.py).
+const ENCRYPTED_XMP: &[u8] = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF/></x:xmpmeta>";
+const ENCRYPTED_STORE: &[u8] = b"placeholder C2PA store for encrypted PDF tests";
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!(
+        "{}/tests/fixtures/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
+}
+
+/// The encrypted fixtures that open without a password: their crypt method, and
+/// whether they have crypt filters (encryption version 4 and later), which a
+/// C2PA store needs.
+const OPENABLE: [(&str, &str, bool); 7] = [
+    ("pdf_rc4_40.pdf", "RC4", false),
+    ("pdf_rc4_128.pdf", "RC4", false),
+    ("pdf_aes_128.pdf", "AESV2", true),
+    ("pdf_aes_256.pdf", "AESV3", true),
+    ("pdf_aes_256_r5.pdf", "AESV3", true),
+    // These open with an empty owner password, not the user password.
+    ("pdf_rc4_owner.pdf", "RC4", false),
+    ("pdf_aes_256_owner.pdf", "AESV3", true),
+];
+
+#[test]
+fn encrypted_pdfs_that_open_without_a_password_are_read() {
+    for (name, method, _) in OPENABLE {
+        let bytes = fixture(name);
+        let asset = asset_io::Asset::open(Cursor::new(bytes.clone()), Some("pdf")).unwrap();
+        assert_eq!(
+            asset.xmp().unwrap().as_deref(),
+            Some(ENCRYPTED_XMP),
+            "{name}"
+        );
+        assert_eq!(
+            asset.c2pa_store().unwrap().as_deref(),
+            Some(ENCRYPTED_STORE),
+            "{name}"
+        );
+        // The stored bytes are the encrypted ones, which a hash covers; the item
+        // says how they are encrypted.
+        let item = asset.c2pa_item().unwrap().unwrap();
+        assert_eq!(
+            item.transfer(),
+            &TransferEncoding::unknown(method).unwrap(),
+            "{name}"
+        );
+        assert_ne!(asset.read_item(item).unwrap(), ENCRYPTED_STORE, "{name}");
+        assert!(matches!(
+            asset.patch(item, ENCRYPTED_STORE),
+            Err(Error::UnsupportedFeature(_))
+        ));
+        let mut copy = Vec::new();
+        asset
+            .write(
+                &mut copy,
+                &asset_io::Updates::new(),
+                &mut asset_io::NullSink,
+            )
+            .unwrap();
+        assert_eq!(copy, bytes, "{name}");
+    }
+}
+
+#[test]
+fn encrypted_pdfs_take_encrypted_xmp_revisions() {
+    let xmp = b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><new/></x:xmpmeta>".to_vec();
+    for (name, method, _) in OPENABLE {
+        let source = asset_io::Asset::open(Cursor::new(fixture(name)), Some("pdf")).unwrap();
+        let mut output = Vec::new();
+        let written = source
+            .write(
+                &mut output,
+                &asset_io::Updates::new().set_xmp(xmp.clone()),
+                &mut asset_io::NullSink,
+            )
+            .unwrap();
+        // The new stream is encrypted like the rest of the document.
+        let output = asset_io::Asset::from_parts(written, Cursor::new(output));
+        let item = output.require_item(ItemKind::Xmp).unwrap();
+        assert_eq!(item.transfer(), &TransferEncoding::unknown(method).unwrap());
+        assert_ne!(output.read_item(item).unwrap(), xmp, "{name}");
+        // The structure the write returned reads it, as a fresh parse does.
+        assert_eq!(
+            output.xmp().unwrap().as_deref(),
+            Some(xmp.as_slice()),
+            "{name}"
+        );
+        let reparsed =
+            asset_io::Asset::open(Cursor::new(output.into_source().into_inner()), Some("pdf"))
+                .unwrap();
+        assert_eq!(
+            reparsed.xmp().unwrap().as_deref(),
+            Some(xmp.as_slice()),
+            "{name}"
+        );
+        assert_eq!(
+            reparsed.c2pa_store().unwrap().as_deref(),
+            Some(ENCRYPTED_STORE),
+            "{name}"
+        );
+
+        // Empty XMP is an empty stream, unencrypted, as in any document.
+        let mut output = Vec::new();
+        let written = source
+            .write(
+                &mut output,
+                &asset_io::Updates::new().set_xmp(Vec::new()),
+                &mut asset_io::NullSink,
+            )
+            .unwrap();
+        assert_eq!(written.total_size(), output.len() as u64, "{name}");
+        let reparsed = asset_io::Asset::open(Cursor::new(output), Some("pdf")).unwrap();
+        assert_eq!(reparsed.xmp().unwrap(), None, "{name}");
+        assert_eq!(
+            reparsed.c2pa_store().unwrap().as_deref(),
+            Some(ENCRYPTED_STORE),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn encrypted_pdfs_take_unencrypted_c2pa_stores_where_crypt_filters_allow() {
+    let placeholder = asset_io::testing::c2pa_store(&[&[0; 64]]);
+    let signed = asset_io::testing::c2pa_store(&[&[7; 64]]);
+    for (name, _, crypt_filters) in OPENABLE {
+        let source = asset_io::Asset::open(Cursor::new(fixture(name)), Some("pdf")).unwrap();
+        let updates = asset_io::Updates::new().set_c2pa(placeholder.clone());
+        let mut output = Vec::new();
+        let written = source.write(&mut output, &updates, &mut asset_io::NullSink);
+        if !crypt_filters {
+            // C2PA 2.5 (A.4.1) requires an Identity crypt filter, which these lack.
+            assert!(
+                matches!(written, Err(Error::UnsupportedFeature(_))),
+                "{name}"
+            );
+            continue;
+        }
+        // The store is not encrypted, so its placeholder can be filled in place.
+        let output = asset_io::Asset::from_parts(written.unwrap(), Cursor::new(output));
+        let item = output.c2pa_item().unwrap().unwrap();
+        assert_eq!(item.transfer(), &TransferEncoding::Identity, "{name}");
+        assert_eq!(output.read_item(item).unwrap(), placeholder, "{name}");
+        output.patch_c2pa_store(&signed).unwrap();
+        let patched =
+            asset_io::Asset::open(Cursor::new(output.into_source().into_inner()), Some("pdf"))
+                .unwrap();
+        assert_eq!(
+            patched.c2pa_store().unwrap(),
+            Some(signed.clone()),
+            "{name}"
+        );
+        assert_eq!(
+            patched.xmp().unwrap().as_deref(),
+            Some(ENCRYPTED_XMP),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn encrypted_pdfs_that_need_a_password_are_unsupported() {
+    let error = asset_io::Asset::open(
+        Cursor::new(fixture("unsupported/pdf_password.pdf")),
+        Some("pdf"),
+    )
+    .map(|_| ())
+    .unwrap_err();
+    assert!(
+        matches!(&error, Error::UnsupportedFeature(reason) if reason.contains("password")),
+        "{error}"
+    );
 }

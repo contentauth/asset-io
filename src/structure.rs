@@ -13,18 +13,23 @@
 
 //! Validated container structure.
 
-use crate::error::{Error, Result};
-use crate::handler::{ContainerHandler, ReadSeek, ReadWriteSeek};
-use crate::item::{Extent, Item, ItemInfo, ItemKind};
-use crate::range::ByteRange;
-use crate::segment::{Name, Role, Segment};
-use crate::segment::{SegmentKind, DEFAULT_CHUNK_SIZE, MAX_SEGMENT_SIZE};
-use crate::sink::{Chunk, Sink};
-use crate::transfer::TransferEncoding;
-use crate::walk::Node;
-use std::borrow::Cow;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
+use std::{
+    borrow::Cow,
+    io::{Read, Seek, SeekFrom, Write},
+    sync::Arc,
+};
+
+use crate::{
+    error::{Error, Result},
+    handler::{ContainerHandler, ReadSeek},
+    io::Io,
+    item::{Extent, Item, ItemInfo, ItemKind},
+    range::ByteRange,
+    segment::{Name, Role, Segment, SegmentKind, DEFAULT_CHUNK_SIZE, MAX_SEGMENT_SIZE},
+    sink::{Chunk, Sink},
+    task::block_on,
+    walk::Node,
+};
 
 /// Upper bound on segments per asset. Bounds memory use on hostile inputs
 /// made of many tiny elements.
@@ -98,6 +103,21 @@ impl SubAsset {
     }
 }
 
+/// A named container unit or unnamed bytes in the asset's box view.
+///
+/// Boxes tile the asset in file order. They may combine several elements, such
+/// as a GIF application extension's sub-blocks; see [`Structure::boxes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BoxInfo {
+    /// The container-defined name, or `None` for unnamed bytes.
+    pub name: Option<Cow<'static, str>>,
+    /// Where the box is.
+    pub range: ByteRange,
+    /// The ranges inside the box that hold asset metadata (XMP, EXIF).
+    pub metadata: Vec<ByteRange>,
+}
+
 /// A region of the file with a role, in file order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -130,9 +150,9 @@ impl<T: std::any::Any + std::fmt::Debug + Send + Sync> Attached for T {
 }
 
 /// A `Structure` holds geometry, and whatever opaque state its container attached
-/// to it (see [`attachment`](Structure::attachment)). It is `Send + Sync` and can be
+/// to it (see [`attachment`](crate::container_api::attachment)). It is `Send + Sync` and can be
 /// shared across threads for parallel reads.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Structure {
     handler: Arc<dyn ContainerHandler>,
     media_type: Cow<'static, str>,
@@ -144,13 +164,26 @@ pub struct Structure {
     /// here on are data beyond the end of it.
     boxes: usize,
     attachment: Option<Arc<dyn Attached>>,
+    /// Where the elements of [subdividing](Segment::subdivides) segments start
+    /// after the first, in file order; see [`StructureBuilder::split`].
+    splits: Vec<Split>,
+    /// See [`is_metadata_only`](Self::is_metadata_only).
+    metadata_only: bool,
+}
+
+/// A boundary inside a subdividing segment: an element starts here.
+#[derive(Debug, Clone, Copy)]
+struct Split {
+    at: u64,
+    header_len: u32,
+    name: Name,
 }
 
 impl Structure {
     /// What the container [attached](StructureBuilder::attach) to this structure, if
     /// it is a `T`. Handlers use it for state that is not geometry: how a payload is
     /// encoded, or what a later write needs to know.
-    pub fn attachment<T: std::any::Any>(&self) -> Option<&T> {
+    pub(crate) fn attachment<T: std::any::Any>(&self) -> Option<&T> {
         self.attachment.as_deref()?.as_any().downcast_ref()
     }
 
@@ -159,9 +192,11 @@ impl Structure {
     /// everything after the primary image. `None` when there are none, and for
     /// containers that do not report it.
     ///
-    /// A box-based hash lists these bytes as one final box named
-    /// [`AFTER_BOX`](crate::AFTER_BOX) (C2PA 18.7.2). A hash of one part of a
-    /// multi-asset file covers that part only and never includes them.
+    /// A box hash lists any boxes among them (the later images of a Multi-Picture
+    /// Format JPEG) as they are, and unnamed bytes at the end as one final box
+    /// (C2PA 2.4, 18.7.2); see [`complete_boxes`](Self::complete_boxes). A hash
+    /// of one part of a multi-asset file covers that part only and never
+    /// includes them.
     pub fn trailing(&self) -> Option<ByteRange> {
         let first = self.segments.get(self.boxes)?;
         ByteRange::new(
@@ -176,6 +211,24 @@ impl Structure {
         self.boxes
     }
 
+    /// Whether this structure came from
+    /// [`ContainerHandler::parse_metadata`](crate::container_api::ContainerHandler::parse_metadata)
+    /// and may describe media data as one opaque segment. Its metadata items can
+    /// be read, but writing, planning, patching and computing hash exclusions are
+    /// refused with [`Error::UnsupportedFeature`]: parse the whole asset for those.
+    pub fn is_metadata_only(&self) -> bool {
+        self.metadata_only
+    }
+
+    pub(crate) fn check_complete(&self) -> Result<()> {
+        if self.metadata_only {
+            return Err(Error::UnsupportedFeature(
+                "operation needs a complete structure, not a metadata-only parse",
+            ));
+        }
+        Ok(())
+    }
+
     /// The sub-assets of the asset, in file order: contiguous, non-overlapping, and
     /// covering every byte. A file that embeds nothing else has one, the whole
     /// file. A Multi-Picture Format JPEG has one per image, plus one for any data
@@ -188,7 +241,7 @@ impl Structure {
     }
 
     /// The handler that parsed this asset.
-    pub fn handler(&self) -> &Arc<dyn ContainerHandler> {
+    pub(crate) fn handler(&self) -> &Arc<dyn ContainerHandler> {
         &self.handler
     }
 
@@ -202,10 +255,12 @@ impl Structure {
         &self.media_type
     }
 
-    /// How a box-based hash names an element of this asset, or `None` if the
-    /// element is not a box. Container knowledge lives in the handler.
-    pub fn box_name(&self, name: Name) -> Option<Cow<'static, str>> {
-        self.handler.box_name(name)
+    /// The container-defined box name of `element`, or `None` if the element is
+    /// not a named box. `segment` identifies the owning segment in this asset;
+    /// `element` may be a finer element reported by [`elements`](Self::elements).
+    /// Container knowledge, including parsed naming context, lives in the handler.
+    pub fn box_name(&self, segment: SegmentId, element: &Segment) -> Option<Cow<'static, str>> {
+        self.handler.box_name(self, segment, element)
     }
 
     /// Asset size in bytes.
@@ -225,38 +280,139 @@ impl Structure {
             .ok_or(Error::NotFound { what: "segment" })
     }
 
-    /// Every element of the file in order, as a hasher sees it: each segment, with
-    /// segments that [subdivide](Segment::subdivides) replaced by their finer
-    /// elements. The elements tile the file exactly as the segments do.
+    /// Every element of the file in order: each segment, with segments that
+    /// [subdivide](Segment::subdivides) replaced by their finer elements.
+    /// The elements tile the file exactly as the segments do.
     ///
     /// `f` receives the owning segment's id and the element. For most segments the
-    /// element is the segment itself. Expanding a subdividing segment reads its
-    /// payload once, streaming, with no allocation proportional to its size.
-    /// The same call works for every container; callers never test the format.
-    pub fn elements<R, F>(&self, src: &mut R, mut f: F) -> Result<()>
+    /// element is the segment itself. The finer elements were found when the asset
+    /// was parsed, so nothing is read. The same call works for every container;
+    /// callers never test the format.
+    pub fn elements<F>(&self, mut f: F) -> Result<()>
     where
-        R: Read + Seek,
         F: FnMut(SegmentId, &Segment) -> Result<()>,
     {
         for (i, seg) in self.segments.iter().enumerate() {
             let id = SegmentId(i as u32);
-            if seg.subdivides() {
-                self.subdivide(src, seg, &mut |e| f(id, e))?;
-            } else {
+            if !seg.subdivides() {
                 f(id, seg)?;
+                continue;
+            }
+            let range = seg.range();
+            let from = self.splits.partition_point(|s| s.at < range.offset());
+            let to = self.splits.partition_point(|s| s.at < range.end());
+            let mut start = range.offset();
+            let mut header_len = seg.header().len() as u32;
+            let mut name = seg.name();
+            for split in self.splits[from..to].iter().chain(std::iter::once(&Split {
+                at: range.end(),
+                header_len: 0,
+                name: Name::None,
+            })) {
+                let len = split.at - start;
+                f(
+                    id,
+                    &Segment::new(ByteRange::new(start, len)?, header_len, 0, seg.kind(), name)?,
+                )?;
+                start = split.at;
+                header_len = split.header_len;
+                name = split.name;
             }
         }
         Ok(())
     }
 
-    fn subdivide<R: Read + Seek>(
-        &self,
-        src: &mut R,
-        seg: &Segment,
-        emit: &mut dyn FnMut(&Segment) -> Result<()>,
-    ) -> Result<()> {
-        let src: &mut dyn ReadSeek = src;
-        self.handler.subdivide(src, seg, emit)
+    /// The asset's boxes in file order, covering every byte once. Reads nothing.
+    ///
+    /// Elements are named by [`box_name`](Self::box_name). An element that
+    /// [continues](ContainerHandler::box_continues) the preceding box is combined
+    /// with it, such as a GIF application's data sub-blocks. Unnamed bytes are
+    /// retained with [`BoxInfo::name`] set to `None`, including trailing data.
+    ///
+    /// Unlike segments (writer-sized units) and elements (the finest tiling),
+    /// boxes describe the container's grouping of those elements.
+    pub fn boxes(&self) -> Result<Vec<BoxInfo>> {
+        self.collect_boxes(None)
+    }
+
+    /// [`boxes`](Self::boxes), grouping the segments carrying `item` under `name`.
+    ///
+    /// The item must belong to this structure. Each contiguous run of its
+    /// segments becomes one box, including framing and any other bytes in those
+    /// segments. Noncontiguous runs remain separate boxes with the same name.
+    /// All other boxes keep their container-defined names. Reads nothing.
+    pub fn boxes_with(&self, item: &Item, name: &str) -> Result<Vec<BoxInfo>> {
+        if !self.items.iter().any(|e| std::ptr::eq(e, item)) {
+            return Err(Error::InvalidFormat(
+                "box grouping requires an item from this structure".into(),
+            ));
+        }
+        self.collect_boxes(Some((item, name)))
+    }
+
+    fn collect_boxes(&self, group: Option<(&Item, &str)>) -> Result<Vec<BoxInfo>> {
+        let grouped: Vec<SegmentId> = group
+            .into_iter()
+            .flat_map(|(item, _)| item.extents().map(|e| e.segment()))
+            .collect();
+        let metadata: Vec<ByteRange> = self
+            .items
+            .iter()
+            .filter(|i| matches!(i.kind(), ItemKind::Xmp | ItemKind::Exif))
+            .flat_map(|i| i.extents().map(|e| e.range()))
+            .collect();
+        let mut boxes: Vec<BoxInfo> = Vec::new();
+        let mut previous_grouped = false;
+        self.elements(|id, element| {
+            let range = element.range();
+            if let Some((_, name)) = group.filter(|_| grouped.contains(&id)) {
+                match boxes.last_mut() {
+                    Some(last) if previous_grouped && last.range.end() == range.offset() => {
+                        last.range =
+                            ByteRange::new(last.range.offset(), last.range.len() + range.len())?;
+                    }
+                    _ => boxes.push(BoxInfo {
+                        name: Some(Cow::Owned(name.to_owned())),
+                        range,
+                        metadata: Vec::new(),
+                    }),
+                }
+                previous_grouped = true;
+                return Ok(());
+            }
+            let follows_group = previous_grouped;
+            previous_grouped = false;
+            if self.handler.box_continues(self, id, element) {
+                return match boxes.last_mut() {
+                    Some(last)
+                        if !follows_group
+                            && last.name.is_some()
+                            && last.range.end() == range.offset() =>
+                    {
+                        last.range =
+                            ByteRange::new(last.range.offset(), last.range.len() + range.len())?;
+                        Ok(())
+                    }
+                    _ => Err(Error::UnsupportedFeature(
+                        "box continuation follows no container box",
+                    )),
+                };
+            }
+            boxes.push(BoxInfo {
+                name: self.box_name(id, element),
+                range,
+                metadata: Vec::new(),
+            });
+            Ok(())
+        })?;
+        for b in &mut boxes {
+            b.metadata = metadata
+                .iter()
+                .filter(|m| b.range.contains(m))
+                .copied()
+                .collect();
+        }
+        Ok(boxes)
     }
 
     /// Every header/payload/trailer run of the file, in order, covering all bytes once.
@@ -333,6 +489,66 @@ impl Structure {
         })
     }
 
+    /// Whether the container's own structure can be represented entirely by
+    /// named boxes. Unnamed trailing bytes do not affect the result.
+    ///
+    /// Returns `false` for an empty structure, unnamed boxes within it, or
+    /// elements that cannot be assembled into boxes. Derived from the generic
+    /// [`boxes`](Self::boxes) view, including subdivisions and continuations;
+    /// this does not select a hashing or signing scheme.
+    pub fn supports_named_boxes(&self) -> bool {
+        let structure_end = self.segments[..self.boxes]
+            .last()
+            .map_or(0, |s| s.range().end());
+        structure_end != 0
+            && self.boxes().is_ok_and(|boxes| {
+                boxes
+                    .iter()
+                    .take_while(|b| b.range.offset() < structure_end)
+                    .all(|b| b.name.is_some())
+            })
+    }
+
+    /// The ranges a C2PA data hash (`c2pa.hash.data`) excludes when `item` is the
+    /// embedded manifest store.
+    ///
+    /// The container's C2PA embedding rules decide whether framing, checksums,
+    /// padding or only stored payload bytes are excluded; see
+    /// [`ContainerHandler::c2pa_data_hash_exclusions`]. Results are ordered,
+    /// nonempty, disjoint, nonadjacent and within the asset. Works on parsed and
+    /// planned structures without reading the source.
+    ///
+    /// The item must be a C2PA item of this structure, usually its
+    /// [`c2pa_item`](Self::c2pa_item). This neither interprets the manifest nor computes a hash.
+    /// Containers whose C2PA embedding uses another binding (ISO BMFF) return
+    /// [`Error::UnsupportedFeature`].
+    pub fn c2pa_data_hash_exclusions(&self, item: &Item) -> Result<Vec<ByteRange>> {
+        self.check_complete()?;
+        if item.kind() != ItemKind::C2pa || !self.items.iter().any(|e| std::ptr::eq(e, item)) {
+            return Err(Error::InvalidFormat(
+                "C2PA data-hash exclusions require a C2PA item from this structure".into(),
+            ));
+        }
+        let mut ranges = self.handler.c2pa_data_hash_exclusions(self, item)?;
+        for range in &ranges {
+            self.check_readable(*range)?;
+        }
+        ranges.retain(|range| !range.is_empty());
+        ranges.sort_by_key(ByteRange::offset);
+        let mut merged: Vec<ByteRange> = Vec::new();
+        for range in ranges {
+            if let Some(last) = merged.last_mut() {
+                if range.offset() <= last.end() {
+                    *last =
+                        ByteRange::new(last.offset(), last.end().max(range.end()) - last.offset())?;
+                    continue;
+                }
+            }
+            merged.push(range);
+        }
+        Ok(merged)
+    }
+
     // ------------------------------------------------------------------
     // Bounded data access
     // ------------------------------------------------------------------
@@ -388,85 +604,297 @@ impl Structure {
         Ok(())
     }
 
-    /// The superbox type UUID of a JUMBF item (ISO/IEC 19566-5): the 16-byte
-    /// type in its description box. Callers compare it with the types they care
-    /// about; this crate attaches no meaning to any of them.
-    ///
-    /// Returns `Ok(None)` if the item is not a JUMBF superbox with a
-    /// description box in the first 32 bytes (including boxes using extended
-    /// lengths, which this does not interpret). Reads at most 32 bytes of an item
-    /// stored as is; an item with a [transfer encoding](Item::transfer) is decoded.
-    pub fn jumbf_type<R: Read + Seek>(&self, src: &mut R, item: &Item) -> Result<Option<[u8; 16]>> {
-        if item.kind() != ItemKind::Jumbf {
-            return Ok(None);
+    /// Append `range` to `out` through `io`, within the same bounds as
+    /// [`read_into`](Self::read_into).
+    async fn read_in(&self, io: &mut Io, range: ByteRange, out: &mut Vec<u8>) -> Result<()> {
+        self.check_readable(range)?;
+        if (out.len() as u64).saturating_add(range.len()) > MAX_SEGMENT_SIZE {
+            return Err(Error::LimitExceeded {
+                what: "read size",
+                limit: MAX_SEGMENT_SIZE,
+            });
         }
-        if let Some(t) = item.jumbf_type() {
-            return Ok(Some(t));
+        let bytes = io.read_vec(range.offset(), range.len() as usize).await?;
+        if out.is_empty() {
+            *out = bytes;
+        } else {
+            out.extend_from_slice(&bytes);
         }
-        if *item.transfer() != TransferEncoding::Identity {
-            // Decode only the head. Stored bytes that do not decode, or whose decoder
-            // is not built in, give no type, as bytes that are not a superbox do.
-            const STORED_HEAD: u64 = 4096;
-            let mut stored = Vec::new();
-            for extent in item.extents() {
-                let left = STORED_HEAD - stored.len() as u64;
-                let r = extent.range();
-                self.read_into(
-                    src,
-                    ByteRange::new(r.offset(), r.len().min(left))?,
-                    &mut stored,
-                )?;
-                if stored.len() as u64 >= STORED_HEAD {
-                    break;
-                }
-            }
-            return match item.transfer().decode_prefix(&stored, 32) {
-                Ok(head) => Ok(crate::jumbf::superbox_type(&head)),
-                Err(Error::InvalidFormat(_) | Error::UnsupportedFeature(_)) => Ok(None),
-                Err(e) => Err(e),
-            };
-        }
-        let first = item.extents().next().ok_or(Error::NotFound {
-            what: "item extent",
-        })?;
-        let r = first.range();
-        if r.len() < 32 {
-            return Ok(None);
-        }
-        let head = self.read_range(src, ByteRange::new(r.offset(), 32)?)?;
-        if &head[4..8] != b"jumb" || &head[12..16] != b"jumd" {
-            return Ok(None);
-        }
-        let mut uuid = [0u8; 16];
-        uuid.copy_from_slice(&head[16..32]);
-        Ok(Some(uuid))
+        Ok(())
     }
 
-    /// The JUMBF store as a reader sees it, or `None` if the asset has none.
-    ///
-    /// Usually that is the one JUMBF item. A file with an `original` store and an
-    /// `update` (ISO BMFF) reads as the two combined, with the update's children
-    /// after the original's. Several unrelated stores are
-    /// [`Error::Ambiguous`]. Merkle boxes are not stores and are never returned.
-    pub fn store<R: Read + Seek>(&self, src: &mut R) -> Result<Option<Vec<u8>>> {
-        use crate::segment::labels::{ORIGINAL, UPDATE};
-        let original = self.items_labelled(ItemKind::Jumbf, ORIGINAL).next();
-        let update = self.items_labelled(ItemKind::Jumbf, UPDATE).next();
-        if let (Some(o), Some(u)) = (original, update) {
-            let o = self.read_content(src, o)?;
-            let u = self.read_content(src, u)?;
-            return crate::jumbf::extend(&o, &u).map(Some);
+    /// [`read_item`](Self::read_item), reading through `io`.
+    pub async fn read_item_async(&self, io: &mut Io, item: &Item) -> Result<Vec<u8>> {
+        let mut stored = Vec::new();
+        for extent in item.extents() {
+            self.read_in(io, extent.range, &mut stored).await?;
         }
-        match self.item(ItemKind::Jumbf)? {
-            Some(e) => self.read_content(src, e).map(Some),
-            None => Ok(None),
-        }
+        Ok(stored)
+    }
+
+    /// [`read_content`](Self::read_content), reading through `io`.
+    pub async fn read_content_async(&self, io: &mut Io, item: &Item) -> Result<Vec<u8>> {
+        let stored = self.read_item_async(io, item).await?;
+        self.handler.decode_content(self, item, stored)
     }
 
     /// The asset's XMP packet, or `None` if it has none. Containers that store XMP
     /// in several pieces return it reassembled.
     pub fn xmp(&self, src: &mut dyn ReadSeek) -> Result<Option<Vec<u8>>> {
         self.handler.read_xmp(self, src)
+    }
+
+    /// [`xmp`](Self::xmp), reading through `io`.
+    pub async fn xmp_async(&self, io: &mut Io) -> Result<Option<Vec<u8>>> {
+        self.handler.read_xmp_async(self, io).await
+    }
+
+    /// [`read_range`](Self::read_range), reading through `io`.
+    pub async fn read_range_async(&self, io: &mut Io, range: ByteRange) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        self.read_in(io, range, &mut out).await?;
+        Ok(out)
+    }
+
+    /// The C2PA manifest store item, or `None` if the asset has none. Several
+    /// stores are [`Error::Ambiguous`].
+    ///
+    /// When the store is kept as an `original` plus an `update` (ISO BMFF), this
+    /// is the `original`; [`c2pa_store`](Self::c2pa_store) reads the two combined.
+    /// A PDF that also holds the stores of earlier revisions (labelled
+    /// `superseded`) gives the latest, the active one. The item is what a caller
+    /// excludes from a hash or patches in place. Needs no I/O: the container
+    /// identified the store while parsing.
+    pub fn c2pa_item(&self) -> Result<Option<&Item>> {
+        use crate::segment::labels::{SUPERSEDED, UPDATE};
+        let mut stores = self
+            .items_of(ItemKind::C2pa)
+            .filter(|item| !matches!(item.label(), Some(UPDATE | SUPERSEDED)));
+        let found = stores.next();
+        let more = stores.count();
+        if more > 0 {
+            return Err(Error::Ambiguous {
+                what: "C2PA manifest store",
+                count: more + 1,
+            });
+        }
+        Ok(found)
+    }
+
+    /// The C2PA manifest store as a reader sees it, or `None` if the asset has
+    /// none: the [`c2pa_item`](Self::c2pa_item) with any transfer encoding undone,
+    /// an `update` appended to its `original` (ISO BMFF), and the stores of earlier
+    /// revisions read before it (PDF). The store is not interpreted.
+    pub fn c2pa_store<R: Read + Seek>(&self, src: &mut R) -> Result<Option<Vec<u8>>> {
+        block_on(self.total_size, src, |mut io| async move {
+            self.c2pa_store_async(&mut io).await
+        })
+    }
+
+    /// [`c2pa_store`](Self::c2pa_store), reading through `io`, for a
+    /// [`Task`](crate::task::Task) where the caller does the reads.
+    pub async fn c2pa_store_async(&self, io: &mut Io) -> Result<Option<Vec<u8>>> {
+        use crate::segment::labels::{ORIGINAL, SUPERSEDED, UPDATE};
+        let Some(item) = self.c2pa_item()? else {
+            return Ok(None);
+        };
+        let store = self.read_content_async(io, item).await?;
+        if item.label() == Some(ORIGINAL) {
+            if let Some(update) = self.items_labelled(ItemKind::C2pa, UPDATE).next() {
+                let update = self.read_content_async(io, update).await?;
+                return crate::jumbf::extend(&store, &update).map(Some);
+            }
+        }
+        let mut earlier: Option<Vec<u8>> = None;
+        for item in self.items_labelled(ItemKind::C2pa, SUPERSEDED) {
+            let next = self.read_content_async(io, item).await?;
+            earlier = Some(match earlier {
+                None => next,
+                Some(earlier) => crate::jumbf::combine_revisions(&earlier, &next)?,
+            });
+        }
+        match earlier {
+            None => Ok(Some(store)),
+            Some(earlier) => crate::jumbf::combine_revisions(&earlier, &store).map(Some),
+        }
+    }
+
+    /// Fill the C2PA store's placeholder in place: the counterpart of
+    /// [`c2pa_store`](Self::c2pa_store) for [`patch_exact`](Self::patch_exact).
+    ///
+    /// `store` is the whole store, as a reader sees it and as
+    /// [`Updates::set_c2pa`](crate::Updates::set_c2pa) takes it. Where the file holds
+    /// that store in parts (an ISO BMFF `original` and `update`, the stores of a PDF's
+    /// revisions), only the active part is patched, with what `store` adds to the
+    /// parts before it. Those must be unchanged, byte for byte: a patch cannot
+    /// rewrite earlier manifests, so a store that does not extend them is
+    /// [`Error::UnsupportedFeature`]. The patched length must match exactly, as
+    /// for `patch_exact`. `out` must contain the asset starting at offset 0.
+    pub fn patch_c2pa_store<W: Read + Write + Seek>(
+        &self,
+        out: &mut W,
+        store: &[u8],
+    ) -> Result<()> {
+        self.prepare_c2pa_patch(out, store)?.apply(out)
+    }
+
+    /// Check a [`patch_c2pa_store`](Self::patch_c2pa_store) against the asset in
+    /// `src`, without writing, and return it ready to apply to a copy of `src`.
+    ///
+    /// For a caller that writes its output to another stream: if this fails, the
+    /// store does not fit the placeholder, so the asset must be written instead.
+    pub fn prepare_c2pa_patch<R: Read + Seek>(
+        &self,
+        src: &mut R,
+        store: &[u8],
+    ) -> Result<C2paPatch<'_>> {
+        self.check_complete()?;
+        let (item, data) = block_on(self.total_size, src, |mut io| async move {
+            self.c2pa_patch_target_async(&mut io, store).await
+        })?;
+        let stored = item.transfer().encode(&data)?.into_owned();
+        self.check_exact(item, stored.len())?;
+        Ok(C2paPatch {
+            structure: self,
+            item,
+            stored,
+        })
+    }
+
+    /// Refuse an exact patch of `item` with `len` stored bytes that the container
+    /// refuses or that does not fill the placeholder exactly.
+    pub(crate) fn check_exact(&self, item: &Item, len: usize) -> Result<()> {
+        // The container's refusal comes before a complaint about the length.
+        self.handler.check_patch(self, item, len)?;
+        if len as u64 != item.len() {
+            return Err(Error::InvalidFormat(format!(
+                "replacement is {} bytes, the placeholder is {}",
+                len,
+                item.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// The item [`patch_c2pa_store`](Self::patch_c2pa_store) writes, and what it
+    /// writes there.
+    pub(crate) async fn c2pa_patch_target_async<'s, 'd>(
+        &'s self,
+        io: &mut Io,
+        store: &'d [u8],
+    ) -> Result<(&'s Item, Cow<'d, [u8]>)> {
+        use crate::segment::labels::{ORIGINAL, SUPERSEDED, UPDATE};
+        let item = self.c2pa_item()?.ok_or(Error::NotFound {
+            what: "C2PA manifest store",
+        })?;
+        let not_extended = || {
+            Error::UnsupportedFeature(
+                "a patched C2PA store must keep the manifests stored before the active part",
+            )
+        };
+        if item.label() == Some(ORIGINAL) {
+            if let Some(update) = self.items_labelled(ItemKind::C2pa, UPDATE).next() {
+                let original = self.read_content_async(io, item).await?;
+                let addition =
+                    crate::jumbf::addition_to(&original, store)?.ok_or_else(not_extended)?;
+                return Ok((update, Cow::Owned(addition)));
+            }
+        }
+        let mut earlier: Option<Vec<u8>> = None;
+        for superseded in self.items_labelled(ItemKind::C2pa, SUPERSEDED) {
+            let next = self.read_content_async(io, superseded).await?;
+            earlier = Some(match earlier {
+                None => next,
+                Some(earlier) => crate::jumbf::combine_revisions(&earlier, &next)?,
+            });
+        }
+        let Some(earlier) = earlier else {
+            return Ok((item, Cow::Borrowed(store)));
+        };
+        // A latest store that a reader takes as a whole store, not an addition to the
+        // earlier ones, is patched with the whole store, as it is read.
+        let latest = self.read_content_async(io, item).await?;
+        let stands_alone = earlier == latest
+            || matches!(crate::jumbf::addition_to(&earlier, &latest), Ok(Some(_)))
+            || crate::jumbf::extend(&earlier, &latest).is_err();
+        if stands_alone {
+            return Ok((item, Cow::Borrowed(store)));
+        }
+        let addition = crate::jumbf::addition_to(&earlier, store)?.ok_or_else(not_extended)?;
+        Ok((item, Cow::Owned(addition)))
+    }
+
+    /// The boxes a C2PA box hash (`c2pa.hash.boxes`, C2PA 18.7) lists:
+    /// [`complete_boxes`](Self::complete_boxes) with the C2PA manifest store as one
+    /// box named `C2PA` and bytes after the structure as one named `c2pa.after`.
+    /// Works without a store (to plan one) and on planned structures; reads
+    /// nothing. Fails as `complete_boxes` does, and as
+    /// [`c2pa_item`](Self::c2pa_item) does for several stores.
+    pub fn c2pa_boxes(&self) -> Result<Vec<BoxInfo>> {
+        const C2PA_BOX: &str = "C2PA";
+        const AFTER_BOX: &str = "c2pa.after";
+        self.complete_boxes(self.c2pa_item()?.map(|item| (item, C2PA_BOX)), AFTER_BOX)
+    }
+
+    /// Every byte of the asset as named boxes, in file order, each byte once: the
+    /// generic [`boxes`](Self::boxes) view with no unnamed box left.
+    ///
+    /// With `group`, the segments of that item are one box with that name, as
+    /// [`boxes_with`](Self::boxes_with) gives them. Unnamed bytes past the end of
+    /// the container's own structure (data appended to a file) are one last box
+    /// named `trailing_name`. Boxes past the structure that are named (later
+    /// images of a Multi-Picture Format JPEG) are listed as they are.
+    ///
+    /// An element of the structure without a box name, or a named box after the
+    /// trailing bytes, is [`Error::UnsupportedFeature`]: the asset cannot be
+    /// described entirely by named boxes. Reads nothing.
+    pub fn complete_boxes(
+        &self,
+        group: Option<(&Item, &str)>,
+        trailing_name: &str,
+    ) -> Result<Vec<BoxInfo>> {
+        let boxes = match group {
+            Some((item, name)) => self.boxes_with(item, name)?,
+            None => self.boxes()?,
+        };
+        let structure_end = self
+            .segments
+            .get(self.boxes)
+            .map_or(self.total_size, |s| s.range().offset());
+        let unsupported = Error::UnsupportedFeature;
+        let mut result = Vec::with_capacity(boxes.len());
+        let mut after: Option<BoxInfo> = None;
+        for b in boxes {
+            if b.name.is_some() {
+                if after.is_some() {
+                    return Err(unsupported("named boxes after unnamed data"));
+                }
+                result.push(b);
+            } else {
+                if b.range.offset() < structure_end {
+                    return Err(unsupported("an element of the structure has no box name"));
+                }
+                match &mut after {
+                    Some(last) => {
+                        last.range = ByteRange::new(
+                            last.range.offset(),
+                            b.range.end() - last.range.offset(),
+                        )?;
+                        last.metadata.extend(b.metadata);
+                    }
+                    None => {
+                        after = Some(BoxInfo {
+                            name: Some(Cow::Owned(trailing_name.to_owned())),
+                            ..b
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(after) = after {
+            result.push(after);
+        }
+        Ok(result)
     }
 
     /// Read an item's extents, concatenated: the bytes stored in the file.
@@ -480,14 +908,16 @@ impl Structure {
 
     /// Read an item's content: [`read_item`](Self::read_item), then the item's
     /// [transfer encoding](Item::transfer) undone. For most items the two are the
-    /// same.
+    /// same. A container whose stored bytes need more than that, such as an
+    /// encrypted PDF stream, decodes them itself; see
+    /// [`ContainerHandler::decode_content`](crate::container_api::ContainerHandler::decode_content).
     pub fn read_content<R: Read + Seek + ?Sized>(
         &self,
         src: &mut R,
         item: &Item,
     ) -> Result<Vec<u8>> {
         let stored = self.read_item(src, item)?;
-        item.transfer().decode(stored)
+        self.handler.decode_content(self, item, stored)
     }
 
     /// Stream a range through a caller-owned buffer; no allocation.
@@ -609,6 +1039,33 @@ impl Structure {
         Ok(())
     }
 
+    /// [`read`](Self::read), reading through `io`. Each chunk borrows the bytes
+    /// `io` holds, so nothing is copied on their way to the sink.
+    pub async fn read_async<K: Sink + ?Sized>(&self, io: &mut Io, sink: &mut K) -> Result<()> {
+        sink.begin(self)?;
+        for r in self.regions() {
+            if !sink.wants(self.segment(r.segment)?, r.role) {
+                continue;
+            }
+            self.check_readable(r.range)?;
+            let mut offset = r.range.offset();
+            let mut remaining = r.range.len();
+            while remaining > 0 {
+                let n = remaining.min(DEFAULT_CHUNK_SIZE as u64) as usize;
+                let data = io.fetch_with(offset, n, n).await?;
+                sink.chunk(Chunk {
+                    segment: r.segment,
+                    role: r.role,
+                    offset,
+                    data: &data[..n],
+                })?;
+                offset += n as u64;
+                remaining -= n as u64;
+            }
+        }
+        Ok(())
+    }
+
     /// Like [`read`](Self::read) over bytes already in memory
     /// (a memory map, say). Nothing is copied: each region reaches the sink as one
     /// chunk borrowed from `data`. A sink that wants parallelism can split the
@@ -639,38 +1096,19 @@ impl Structure {
     /// zero-filled so the structure is unchanged. Container checksums that cover
     /// the patched payload (PNG CRC) are recomputed. `out` must contain the
     /// asset starting at offset 0.
+    ///
+    /// [`patch_async`](Self::patch_async) computes the same writes without
+    /// doing I/O.
     pub fn patch<W: Read + Write + Seek>(
         &self,
         out: &mut W,
         item: &Item,
         data: &[u8],
     ) -> Result<()> {
-        self.handler.check_patch(self, item, data.len())?;
-        let capacity = item.len();
-        if data.len() as u64 > capacity {
-            return Err(Error::LimitExceeded {
-                what: "patch exceeds payload capacity",
-                limit: capacity,
-            });
-        }
-        let mut rest = data;
-        for extent in item.extents() {
-            let take = (rest.len() as u64).min(extent.range.len()) as usize;
-            out.seek(SeekFrom::Start(extent.range.offset()))?;
-            out.write_all(&rest[..take])?;
-            write_zeros(out, extent.range.len() - take as u64)?;
-            rest = &rest[take..];
-        }
-        // Extents are in order; fix each segment's trailer once.
-        let mut last: Option<SegmentId> = None;
-        for extent in item.extents() {
-            if last != Some(extent.segment) {
-                last = Some(extent.segment);
-                self.fix_trailer(out, extent.segment)?;
-            }
-        }
-        out.flush()?;
-        Ok(())
+        block_on(self.total_size, out, |mut io| async move {
+            self.patch_async(&mut io, item, data).await
+        })?
+        .apply(out)
     }
 
     /// Write this asset to `out` with `updates` applied, delivering every output
@@ -685,6 +1123,7 @@ impl Structure {
         updates: &crate::Updates,
         sink: &mut dyn crate::sink::Sink,
     ) -> Result<Structure> {
+        self.check_complete()?;
         self.handler.write(self, src, out, updates, sink)
     }
 
@@ -696,6 +1135,7 @@ impl Structure {
     /// manifest will go (and size a hash exclusion for it) before producing any
     /// output. A container that cannot plan reports [`Error::UnsupportedFormat`].
     pub fn plan(&self, src: &mut dyn ReadSeek, updates: &crate::Updates) -> Result<Structure> {
+        self.check_complete()?;
         self.handler.plan(self, src, updates)
     }
 
@@ -708,7 +1148,7 @@ impl Structure {
     /// Unlike [`patch`](Self::patch), which zero-fills a shorter `data`, a length
     /// mismatch is an error: it means the placeholder was not sized correctly.
     ///
-    /// Writing the store again with `set_jumbf` is not a substitute: that is free
+    /// Writing the store again with `set_c2pa` is not a substitute: that is free
     /// to change the size.
     ///
     /// `data` is the content, not what is stored: an item with a
@@ -720,33 +1160,29 @@ impl Structure {
         item: &Item,
         data: &[u8],
     ) -> Result<()> {
+        self.check_complete()?;
         let stored = item.transfer().encode(data)?;
-        // The container's refusal comes before a complaint about the length.
-        self.handler.check_patch(self, item, stored.len())?;
-        if stored.len() as u64 != item.len() {
-            return Err(Error::InvalidFormat(format!(
-                "replacement is {} bytes, the placeholder is {}",
-                stored.len(),
-                item.len()
-            )));
-        }
+        self.check_exact(item, stored.len())?;
         self.patch(out, item, &stored)
-    }
-
-    fn fix_trailer<W: Read + Write + Seek>(&self, out: &mut W, id: SegmentId) -> Result<()> {
-        let out: &mut dyn ReadWriteSeek = out;
-        self.handler.fix_trailer(out, self, id)
     }
 }
 
-fn write_zeros<W: Write>(w: &mut W, mut n: u64) -> Result<()> {
-    static ZEROS: [u8; 4096] = [0; 4096];
-    while n > 0 {
-        let k = n.min(ZEROS.len() as u64) as usize;
-        w.write_all(&ZEROS[..k])?;
-        n -= k as u64;
+/// A C2PA store patch checked against an asset by
+/// [`Structure::prepare_c2pa_patch`], ready to write.
+#[derive(Debug)]
+pub struct C2paPatch<'s> {
+    structure: &'s Structure,
+    item: &'s Item,
+    /// What the item holds after the patch, transfer-encoded.
+    stored: Vec<u8>,
+}
+
+impl C2paPatch<'_> {
+    /// Write the patch into `out`, which must hold the asset the patch was
+    /// prepared from, starting at offset 0.
+    pub fn apply<W: Read + Write + Seek>(&self, out: &mut W) -> Result<()> {
+        self.structure.patch(out, self.item, &self.stored)
     }
-    Ok(())
 }
 
 /// Builds a [`Structure`], rejecting anything that would violate its invariants.
@@ -763,6 +1199,8 @@ pub struct StructureBuilder {
     /// Segment index where data beyond the container's structure starts, if declared.
     boxes: Option<usize>,
     attachment: Option<Arc<dyn Attached>>,
+    splits: Vec<Split>,
+    metadata_only: bool,
 }
 
 impl StructureBuilder {
@@ -782,11 +1220,20 @@ impl StructureBuilder {
             sub_starts: Vec::new(),
             boxes: None,
             attachment: None,
+            splits: Vec::new(),
+            metadata_only: false,
         }
     }
 
+    /// Mark the structure as built by a
+    /// [metadata-only parse](crate::container_api::ContainerHandler::parse_metadata),
+    /// so it cannot be written, planned, patched or used for hash exclusions.
+    pub fn metadata_only(&mut self) {
+        self.metadata_only = true;
+    }
+
     /// Keep `value` with the structure, for the container's own use later (read it
-    /// back with [`Structure::attachment`]). It is opaque to everything else. One
+    /// back with [`crate::container_api::attachment`]). It is opaque to everything else. One
     /// value is kept; a second replaces the first.
     pub fn attach<T: std::any::Any + std::fmt::Debug + Send + Sync>(
         &mut self,
@@ -860,7 +1307,7 @@ impl StructureBuilder {
 
     /// Append a segment. It must start at the cursor and end within the asset.
     pub fn push(&mut self, seg: Segment) -> Result<SegmentId> {
-        if self.segments.len() >= MAX_SEGMENTS {
+        if self.segments.len() + self.splits.len() >= MAX_SEGMENTS {
             return Err(Error::LimitExceeded {
                 what: "segments",
                 limit: MAX_SEGMENTS as u64,
@@ -948,14 +1395,62 @@ impl StructureBuilder {
             .ok_or(Error::NotFound { what: "segment" })
     }
 
-    /// Record that a pushed segment contains finer elements that the container
-    /// can enumerate by reading its payload.
-    pub fn mark_subdivides(&mut self, id: SegmentId) -> Result<()> {
-        let slot = self
+    /// Record that pushed segment `id` holds a finer element starting at `at`,
+    /// framed by `header_len` bytes and named `name`: the segment
+    /// [subdivides](Segment::subdivides), and its first element runs from its own
+    /// start to its first split. Splits are recorded in file order, inside the
+    /// segment's payload, and count towards [`MAX_SEGMENTS`].
+    pub fn split(&mut self, id: SegmentId, at: u64, header_len: u32, name: Name) -> Result<()> {
+        if self.segments.len() + self.splits.len() >= MAX_SEGMENTS {
+            return Err(Error::LimitExceeded {
+                what: "segment count",
+                limit: MAX_SEGMENTS as u64,
+            });
+        }
+        let seg = self
             .segments
             .get_mut(id.index())
             .ok_or(Error::NotFound { what: "segment" })?;
-        *slot = slot.with_subdivision();
+        let fits = at
+            .checked_add(u64::from(header_len))
+            .is_some_and(|end| end <= seg.range().end());
+        if at < seg.payload().offset()
+            || !fits
+            || self.splits.last().is_some_and(|last| last.at >= at)
+        {
+            return Err(Error::invalid_segment(
+                at,
+                "split out of order or outside its segment",
+            ));
+        }
+        *seg = seg.with_subdivision();
+        self.splits.push(Split {
+            at,
+            header_len,
+            name,
+        });
+        Ok(())
+    }
+
+    /// Copy the splits of `src`'s segment `from` to pushed segment `id`, which
+    /// holds the same bytes.
+    pub(crate) fn split_like(
+        &mut self,
+        id: SegmentId,
+        src: &Structure,
+        from: SegmentId,
+    ) -> Result<()> {
+        let from = src.segment(from)?.range();
+        let to = self.segment(id)?.range().offset();
+        let first = src.splits.partition_point(|s| s.at < from.offset());
+        for split in src.splits[first..].iter().take_while(|s| s.at < from.end()) {
+            self.split(
+                id,
+                to + (split.at - from.offset()),
+                split.header_len,
+                split.name,
+            )?;
+        }
         Ok(())
     }
 
@@ -1058,6 +1553,8 @@ impl StructureBuilder {
             subassets,
             boxes,
             attachment: self.attachment,
+            splits: self.splits,
+            metadata_only: self.metadata_only,
         })
     }
 }
@@ -1065,6 +1562,7 @@ impl StructureBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::container_api::{BoxFuture, FormatSpec};
 
     /// A handler that only exists to own structures in these tests.
     #[derive(Debug)]
@@ -1074,16 +1572,20 @@ mod tests {
         fn id(&self) -> &'static str {
             "test"
         }
-        fn formats(&self) -> &[crate::FormatSpec] {
-            const F: &[crate::FormatSpec] = &[crate::FormatSpec::new("application/x-test", "test")];
+
+        fn formats(&self) -> &[FormatSpec] {
+            const F: &[FormatSpec] = &[FormatSpec::new("application/x-test", "test")];
             F
         }
-        fn parse_async(
-            self: Arc<Self>,
-            _: crate::Io,
-        ) -> crate::BoxFuture<'static, Result<Structure>> {
+
+        fn box_continues(&self, structure: &Structure, segment: SegmentId, _: &Segment) -> bool {
+            structure.attachment::<SegmentId>() == Some(&segment)
+        }
+
+        fn parse_async(self: Arc<Self>, _: crate::io::Io) -> BoxFuture<'static, Result<Structure>> {
             Box::pin(async { Err(Error::UnsupportedFormat) })
         }
+
         fn write(
             &self,
             _: &Structure,
@@ -1098,6 +1600,170 @@ mod tests {
 
     fn builder(total: u64) -> StructureBuilder {
         StructureBuilder::new(Arc::new(TestHandler), "application/x-test", total)
+    }
+
+    #[test]
+    fn named_box_support_requires_a_nonempty_named_structure() {
+        assert!(!builder(0).finish().unwrap().supports_named_boxes());
+
+        let mut b = builder(8);
+        b.push_span(SegmentKind::Other, Name::FourCC(*b"HEAD"), 0, 8, 0)
+            .unwrap();
+        assert!(b.finish().unwrap().supports_named_boxes());
+    }
+
+    #[test]
+    fn named_box_support_checks_subdivisions_not_just_segments() {
+        let mut b = builder(8);
+        let id = b
+            .push_span(SegmentKind::MediaData, Name::FourCC(*b"SCAN"), 0, 8, 0)
+            .unwrap();
+        b.split(id, 4, 0, Name::None).unwrap();
+        let s = b.finish().unwrap();
+        assert!(s.box_name(id, s.segment(id).unwrap()).is_some());
+        assert!(!s.supports_named_boxes());
+    }
+
+    #[test]
+    fn boxes_keep_unnamed_bytes_without_hashing_restrictions() {
+        let mut b = builder(12);
+        for name in [Name::FourCC(*b"HEAD"), Name::None, Name::FourCC(*b"TAIL")] {
+            b.push_span(SegmentKind::Other, name, 0, 4, 0).unwrap();
+        }
+        let s = b.finish().unwrap();
+        let boxes = s.boxes().unwrap();
+        assert_eq!(
+            boxes.iter().map(|b| b.name.as_deref()).collect::<Vec<_>>(),
+            [Some("HEAD"), None, Some("TAIL")]
+        );
+        assert!(!s.supports_named_boxes());
+        for (i, b) in boxes.iter().enumerate() {
+            assert_eq!(b.range, ByteRange::new(i as u64 * 4, 4).unwrap());
+        }
+        assert!(matches!(
+            s.complete_boxes(None, "after"),
+            Err(Error::UnsupportedFeature(_))
+        ));
+    }
+
+    #[test]
+    fn grouping_uses_item_membership_not_the_supplied_name() {
+        let mut b = builder(24);
+        let mut ids = Vec::new();
+        for _ in 0..6 {
+            ids.push(
+                b.push_span(SegmentKind::Metadata, Name::FourCC(*b"C2PA"), 0, 4, 0)
+                    .unwrap(),
+            );
+        }
+        b.split(ids[1], 6, 0, Name::Marker(0x01)).unwrap();
+        b.item_of_segments(ItemInfo::xmp(), &[ids[1], ids[2], ids[4]])
+            .unwrap();
+        let s = b.finish().unwrap();
+        let item = s.require_item(ItemKind::Xmp).unwrap();
+        let name = String::from("C2PA");
+        let boxes = s.boxes_with(item, &name).unwrap();
+        drop(name);
+        assert_eq!(
+            boxes.iter().map(|b| b.range).collect::<Vec<_>>(),
+            [(0, 4), (4, 8), (12, 4), (16, 4), (20, 4)]
+                .map(|(offset, len)| ByteRange::new(offset, len).unwrap())
+        );
+        assert!(boxes.iter().all(|b| b.name.as_deref() == Some("C2PA")));
+        assert_eq!(
+            boxes[1].metadata,
+            [ByteRange::new(4, 4).unwrap(), ByteRange::new(8, 4).unwrap()]
+        );
+        assert_eq!(boxes[3].metadata, [ByteRange::new(16, 4).unwrap()]);
+        assert_eq!(s.boxes().unwrap().len(), 7);
+    }
+
+    #[test]
+    fn box_continuations_preserve_metadata_and_do_not_depend_on_names() {
+        let mut b = builder(8);
+        let first = b
+            .push_span(SegmentKind::Metadata, Name::FourCC(*b"C2PA"), 0, 4, 0)
+            .unwrap();
+        let rest = b
+            .push_span(SegmentKind::Metadata, Name::None, 0, 4, 0)
+            .unwrap();
+        b.attach(rest);
+        b.item_of_segments(ItemInfo::xmp(), &[first, rest]).unwrap();
+        let s = b.finish().unwrap();
+        let boxes = s.boxes().unwrap();
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].name.as_deref(), Some("C2PA"));
+        assert_eq!(boxes[0].range, ByteRange::new(0, 8).unwrap());
+        assert!(s.supports_named_boxes());
+        assert_eq!(
+            boxes[0].metadata,
+            [ByteRange::new(0, 4).unwrap(), ByteRange::new(4, 4).unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_continuation_needs_a_container_box_not_an_unrelated_group() {
+        for first_name in [Name::None, Name::FourCC(*b"HEAD")] {
+            let mut b = builder(8);
+            let first = b
+                .push_span(SegmentKind::Metadata, first_name, 0, 4, 0)
+                .unwrap();
+            let rest = b
+                .push_span(SegmentKind::Metadata, Name::None, 0, 4, 0)
+                .unwrap();
+            b.attach(rest);
+            b.item_of_segments(ItemInfo::xmp(), &[first]).unwrap();
+            let s = b.finish().unwrap();
+            if first_name.is_none() {
+                assert!(matches!(s.boxes(), Err(Error::UnsupportedFeature(_))));
+                assert!(!s.supports_named_boxes());
+            } else {
+                assert_eq!(s.boxes().unwrap().len(), 1);
+            }
+            assert!(matches!(
+                s.boxes_with(s.require_item(ItemKind::Xmp).unwrap(), "custom"),
+                Err(Error::UnsupportedFeature(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn only_the_c2pa_view_names_and_combines_trailing_bytes() {
+        let mut b = builder(12);
+        b.push_span(SegmentKind::Other, Name::FourCC(*b"HEAD"), 0, 4, 0)
+            .unwrap();
+        b.end_boxes().unwrap();
+        for _ in 0..2 {
+            b.push_span(SegmentKind::Other, Name::None, 0, 4, 0)
+                .unwrap();
+        }
+        let s = b.finish().unwrap();
+        let boxes = s.boxes().unwrap();
+        assert_eq!(boxes.len(), 3);
+        assert!(boxes[1..].iter().all(|b| b.name.is_none()));
+        assert!(s.supports_named_boxes());
+        let c2pa = s.complete_boxes(None, "after").unwrap();
+        assert_eq!(c2pa.len(), 2);
+        assert_eq!(c2pa[1].name.as_deref(), Some("after"));
+        assert_eq!(c2pa[1].range, ByteRange::new(4, 8).unwrap());
+    }
+
+    #[test]
+    fn only_complete_boxes_rejects_boxes_after_unnamed_trailing_data() {
+        let mut b = builder(12);
+        b.push_span(SegmentKind::Other, Name::FourCC(*b"HEAD"), 0, 4, 0)
+            .unwrap();
+        b.end_boxes().unwrap();
+        b.push_span(SegmentKind::Other, Name::None, 0, 4, 0)
+            .unwrap();
+        b.push_span(SegmentKind::Other, Name::FourCC(*b"TAIL"), 0, 4, 0)
+            .unwrap();
+        let s = b.finish().unwrap();
+        assert_eq!(s.boxes().unwrap().len(), 3);
+        assert!(matches!(
+            s.complete_boxes(None, "after"),
+            Err(Error::UnsupportedFeature(_))
+        ));
     }
 
     #[test]
@@ -1206,9 +1872,9 @@ mod tests {
         assert_eq!(covered, 30);
         let e = s.require_item(ItemKind::Xmp).unwrap();
         assert_eq!(e.len(), 8);
-        assert!(s.item(ItemKind::Jumbf).unwrap().is_none());
+        assert!(s.item(ItemKind::C2pa).unwrap().is_none());
         assert!(matches!(
-            s.require_item(ItemKind::Jumbf),
+            s.require_item(ItemKind::C2pa),
             Err(Error::NotFound { .. })
         ));
     }
@@ -1242,11 +1908,11 @@ mod tests {
         let c = b
             .push_span(SegmentKind::Metadata, Name::None, 0, 4, 0)
             .unwrap();
-        b.item_of_segments(ItemInfo::jumbf(), &[a]).unwrap();
-        b.item_of_segments(ItemInfo::jumbf(), &[c]).unwrap();
+        b.item_of_segments(ItemInfo::c2pa(), &[a]).unwrap();
+        b.item_of_segments(ItemInfo::c2pa(), &[c]).unwrap();
         let s = b.finish().unwrap();
         assert!(matches!(
-            s.item(ItemKind::Jumbf),
+            s.item(ItemKind::C2pa),
             Err(Error::Ambiguous { count: 2, .. })
         ));
     }

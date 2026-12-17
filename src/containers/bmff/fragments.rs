@@ -6,9 +6,10 @@
 
 //! Movie-fragment geometry, independent of track and sample interpretation.
 
+use std::ops::Range;
+
 use super::ID;
 use crate::{ByteRange, Error, Name, Result, Structure};
-use std::ops::Range;
 
 /// One movie fragment: a `moof` and the top-level boxes following it, up to the
 /// next `moof` or the end of the stream. This includes auxiliary metadata and,

@@ -13,10 +13,10 @@ Detection recognizes `styp`, `moof`, `sidx`, `emsg`, and `prft` prefixes as well
 fetch URLs, parse MPDs, join streams, hash, or sign them.
 
 ```rust,no_run
-use asset_io::containers::bmff::{fragment_layout, parse};
+use asset_io::containers::bmff::{fragment_layout, handler};
 
 let mut src = std::fs::File::open("segment.m4s")?;
-let structure = parse(&mut src)?;
+let structure = handler().parse(&mut src)?;
 let layout = fragment_layout(&structure)?;
 for fragment in layout.fragments() {
     println!("{:?}: moof {:?}", fragment.range(), fragment.moof());

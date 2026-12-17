@@ -23,7 +23,7 @@
 //!
 //! C2PA's content provenance boxes (`uuid` D8FEC3D6-...) are
 //! [`Metadata`](SegmentKind::Metadata) segments holding one item each:
-//! `manifest`, `original` and `update` boxes are [`ItemKind::Jumbf`] items
+//! `manifest`, `original` and `update` boxes are [`ItemKind::C2pa`] items
 //! labelled with their purpose, whose payload is the manifest store itself (the
 //! purpose string and the merkle offset field belong to the header). `merkle` boxes
 //! are [`ItemKind::Other`] items labelled `merkle`. An XMP `uuid` box is an
@@ -60,9 +60,9 @@
 //!
 //! # Writing
 //!
-//! `Updates::set_jumbf` writes a `manifest` box: it replaces the existing
+//! `Updates::set_c2pa` writes a `manifest` box: it replaces the existing
 //! `manifest` (or `original`) box in place, or is inserted after `ftyp`. Any
-//! `update` box is dropped, as when a file is re-signed. `remove_jumbf` drops every
+//! `update` box is dropped, as when a file is re-signed. `remove_c2pa` drops every
 //! C2PA box. XMP follows the same placement rules, and is always written as the
 //! `uuid` box. DASH media segments use the same rules after `styp`, or before
 //! the first box when no type box is present.
@@ -72,13 +72,15 @@
 //! when the XMP `uuid` box is set or removed).
 //!
 //! [`BmffUpdates::set_merkle`] replaces the `merkle` boxes with new ones, placed right
-//! after the last `mdat`; `remove_merkle` drops them. A file that has them takes a
+//! after the last `mdat`, or, in a fragmented file (one with `moof` boxes), one
+//! immediately before each `moof`, as C2PA requires of a fragment file and of a flat
+//! fragmented file; `remove_merkle` drops them. A file that has them takes a
 //! new manifest only if they are also set or removed, since they belong with the
 //! manifest that describes them. The boxes can be written as placeholders of their
 //! final size and filled in with `Structure::patch_exact` once the media has been
 //! hashed during the write.
 //!
-//! `set_jumbf(store).as_update()` is the same as `set_jumbf` unless the new store begins
+//! `set_c2pa(store).as_update()` is the same as `set_c2pa` unless the new store begins
 //! with the manifests already in the file, byte for byte. Then those stay as they
 //! are (a `manifest` box becomes `original`; only its purpose changes) and the
 //! rest is written as the `update` box, added at the end of the file or replacing
@@ -99,33 +101,35 @@
 mod fragments;
 mod heif_items;
 
+use std::{borrow::Cow, io::SeekFrom, sync::Arc};
+
 pub use fragments::{fragment_layout, Fragment, FragmentLayout};
 
-use crate::plan::{OffsetMap, Relocate, WritePlan};
 use crate::{
-    block_on, BoxFuture, ByteRange, ContainerHandler, Encoding, Error, Existing, FormatSpec, Io,
-    Item, ItemInfo, ItemKind, MetadataSlot, MetadataUpdate, Name, Node, PlanBuilder, ReadSeek,
-    Relation, RelationKind, Result, Role, Segment, SegmentId, SegmentKind, Structure,
-    StructureBuilder, Updates, MAX_SEGMENT_SIZE,
+    container_api,
+    container_api::{
+        block_on, BoxFuture, ContainerHandler, Existing, FormatSpec, Io, ItemInfo, MetadataSlot,
+        MetadataUpdate, OffsetMap, PlanBuilder, ReadSeek, Relocate, StructureBuilder, WritePlan,
+        MAX_SEGMENT_SIZE,
+    },
+    ByteRange, Encoding, Error, Item, ItemKind, Name, Node, Relation, RelationKind, Result, Role,
+    Segment, SegmentId, SegmentKind, Structure, Updates,
 };
-use std::borrow::Cow;
-use std::io::{Read, Seek, SeekFrom};
-use std::sync::Arc;
 
 /// C2PA content provenance box type, `D8FEC3D6-1B0E-483C-9297-5828877EC481`.
-pub const C2PA_UUID: [u8; 16] = [
+const C2PA_UUID: [u8; 16] = [
     0xd8, 0xfe, 0xc3, 0xd6, 0x1b, 0x0e, 0x48, 0x3c, 0x92, 0x97, 0x58, 0x28, 0x87, 0x7e, 0xc4, 0x81,
 ];
 /// XMP box type, `BE7ACFCB-97A9-42E8-9C71-999491E3AFAC`.
-pub const XMP_UUID: [u8; 16] = [
+const XMP_UUID: [u8; 16] = [
     0xbe, 0x7a, 0xcf, 0xcb, 0x97, 0xa9, 0x42, 0xe8, 0x9c, 0x71, 0x99, 0x94, 0x91, 0xe3, 0xaf, 0xac,
 ];
 
 /// Maximum nesting depth followed by [`walk`](ContainerHandler::walk).
-pub const MAX_BOX_DEPTH: u32 = 32;
+const MAX_BOX_DEPTH: u32 = 32;
 
 /// Purpose labels of C2PA boxes (see [`labels`](crate::labels)).
-pub use crate::labels::{MANIFEST, MERKLE, ORIGINAL, UPDATE};
+use crate::labels::{MANIFEST, MERKLE, ORIGINAL, UPDATE};
 
 /// What to do with the `merkle` boxes of a file; see [`BmffUpdates`].
 #[derive(Debug, Clone, Default)]
@@ -148,7 +152,9 @@ pub trait BmffUpdates: Sized {
     /// Replace the file's merkle boxes with one box per payload.
     ///
     /// The boxes are written immediately after the last `mdat`, and any existing
-    /// merkle boxes are dropped. All payloads are usually the same length (the C2PA
+    /// merkle boxes are dropped. In a fragmented file, one with `moof` boxes, there
+    /// must be one payload per `moof`, and each box is written immediately before
+    /// its `moof`. All payloads are usually the same length (the C2PA
     /// specification pads them to one length).
     ///
     /// The content usually depends on hashes of the media, which exist only after
@@ -219,9 +225,9 @@ const FULL_BOXES: &[[u8; 4]] = &[
 
 const UUID: [u8; 4] = *b"uuid";
 const MDAT: [u8; 4] = *b"mdat";
+const MOOF: [u8; 4] = *b"moof";
 const FTYP: [u8; 4] = *b"ftyp";
 const STYP: [u8; 4] = *b"styp";
-const MOOF: [u8; 4] = *b"moof";
 const META: [u8; 4] = *b"meta";
 const HDLR: [u8; 4] = *b"hdlr";
 
@@ -238,6 +244,17 @@ pub fn handler() -> Arc<dyn ContainerHandler> {
 pub const ID: &str = "bmff";
 
 impl ContainerHandler for BmffHandler {
+    // C2PA binds ISO BMFF with `c2pa.hash.bmff`, not a data hash.
+    fn c2pa_data_hash_exclusions(
+        &self,
+        _structure: &Structure,
+        _item: &crate::Item,
+    ) -> Result<Vec<crate::ByteRange>> {
+        Err(Error::UnsupportedFeature(
+            "C2PA data-hash exclusions for ISO BMFF",
+        ))
+    }
+
     fn id(&self) -> &'static str {
         ID
     }
@@ -298,7 +315,7 @@ impl ContainerHandler for BmffHandler {
         src: &mut dyn ReadSeek,
         updates: &Updates,
     ) -> Result<Structure> {
-        crate::block_on(src_structure.total_size(), src, |mut io| async move {
+        block_on(src_structure.total_size(), src, |mut io| async move {
             let (ops, boxes, map) = plan(src_structure, &mut io, updates).await?;
             let plan = assemble(src_structure, &mut io, ops, &boxes, map, false).await?;
             Ok(plan.into_structure())
@@ -307,7 +324,7 @@ impl ContainerHandler for BmffHandler {
 
     fn compose(&self, kind: ItemKind, data: &[u8]) -> Result<Vec<u8>> {
         let op = match kind {
-            ItemKind::Jumbf => new_c2pa(data)?,
+            ItemKind::C2pa => new_c2pa(data)?,
             ItemKind::Xmp => new_xmp(data)?,
             _ => return Err(Error::UnsupportedFormat),
         };
@@ -322,12 +339,17 @@ impl ContainerHandler for BmffHandler {
         Ok(out)
     }
 
-    fn read_xmp(&self, structure: &Structure, src: &mut dyn ReadSeek) -> Result<Option<Vec<u8>>> {
-        let mut src = src;
-        match xmp_item(structure)? {
-            Some(e) => structure.read_content(&mut src, e).map(Some),
-            None => Ok(None),
-        }
+    fn read_xmp_async<'f>(
+        &'f self,
+        structure: &'f Structure,
+        io: &'f mut Io,
+    ) -> BoxFuture<'f, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            match xmp_item(structure)? {
+                Some(e) => structure.read_content_async(io, e).await.map(Some),
+                None => Ok(None),
+            }
+        })
     }
 
     fn walk(
@@ -344,7 +366,8 @@ impl ContainerHandler for BmffHandler {
 }
 
 /// Parse the top-level boxes of a BMFF file into a validated structure.
-pub fn parse<R: Read + Seek>(src: &mut R) -> Result<Structure> {
+#[cfg(test)]
+fn parse<R: std::io::Read + std::io::Seek>(src: &mut R) -> Result<Structure> {
     handler().parse(src)
 }
 
@@ -496,16 +519,17 @@ where
         let here = path.len();
         path.push('/');
         path.push_str(&String::from_utf8_lossy(&h.ty));
-        f(&Node {
-            path: &path,
-            name: Name::FourCC(h.ty),
-            range: crate::ByteRange::new(at, h.size)?,
+        let mut node = Node::new(
+            &path,
+            Name::FourCC(h.ty),
+            crate::ByteRange::new(at, h.size)?,
             header_len,
             depth,
-            version,
-            flags,
-            user_type,
-        })?;
+        );
+        node.version = version;
+        node.flags = flags;
+        node.user_type = user_type;
+        f(&node)?;
         if let Some(level) = levels.last_mut() {
             level.at = box_end;
         }
@@ -584,7 +608,7 @@ impl BoxItem {
             BoxItem::C2pa(MERKLE) => {
                 ItemInfo::new(ItemKind::Other, Encoding::Unknown).label(MERKLE)
             }
-            BoxItem::C2pa(label) => ItemInfo::jumbf().label(label),
+            BoxItem::C2pa(label) => ItemInfo::c2pa().label(label),
             BoxItem::Xmp => ItemInfo::xmp(),
         }
     }
@@ -599,7 +623,7 @@ impl BoxItem {
             item.label().and_then(|l| purpose_label(l.as_bytes())),
             item.kind(),
         ) {
-            (Some(label), ItemKind::Jumbf | ItemKind::Other) => Some(BoxItem::C2pa(label)),
+            (Some(label), ItemKind::C2pa | ItemKind::Other) => Some(BoxItem::C2pa(label)),
             (None, ItemKind::Xmp) => Some(BoxItem::Xmp),
             _ => None,
         }
@@ -626,7 +650,7 @@ fn xmp_item(s: &Structure) -> Result<Option<&Item>> {
         return Ok(Some(first));
     }
     let items: Vec<&Item> = s.items_of(ItemKind::Xmp).collect();
-    if let Some(HeifPrimary(primary)) = s.attachment::<HeifPrimary>() {
+    if let Some(HeifPrimary(primary)) = container_api::attachment::<HeifPrimary>(s) {
         let describes = |e: &&Item| {
             e.relations()
                 .iter()
@@ -1627,10 +1651,10 @@ async fn plan<'a>(
     // so that store is left as it is (as the original) and only what follows it is
     // written, as the update. Anything else is written as a whole.
     let frozen = src
-        .items_labelled(ItemKind::Jumbf, MANIFEST)
+        .items_labelled(ItemKind::C2pa, MANIFEST)
         .next()
-        .or_else(|| src.items_labelled(ItemKind::Jumbf, ORIGINAL).next());
-    let mut addition: Option<Vec<u8>> = match (updates.jumbf(), updates.is_jumbf_update(), frozen) {
+        .or_else(|| src.items_labelled(ItemKind::C2pa, ORIGINAL).next());
+    let mut addition: Option<Vec<u8>> = match (updates.c2pa(), updates.is_c2pa_update(), frozen) {
         (MetadataUpdate::Set(full), true, Some(e)) => {
             let existing = read_item(src, io, e).await?;
             crate::jumbf::addition_to(&existing, full)?
@@ -1645,7 +1669,7 @@ async fn plan<'a>(
             "an update manifest cannot change merkle boxes".into(),
         ));
     }
-    if matches!(updates.jumbf(), MetadataUpdate::Set(_))
+    if matches!(updates.c2pa(), MetadataUpdate::Set(_))
         && !update_mode
         && merkle_kept
         && labels.contains(&Some(MERKLE))
@@ -1654,27 +1678,43 @@ async fn plan<'a>(
             "a file with merkle boxes needs them set or removed to take a new manifest".into(),
         ));
     }
-    // Merkle boxes go right after the last mdat.
+    // Merkle boxes go right after the last mdat, or in a fragmented file right
+    // before each moof.
     let last_mdat = segs.iter().rposition(|s| s.name() == Name::FourCC(MDAT));
-    if matches!(updates.merkle(), MerkleUpdate::Set(_)) && last_mdat.is_none() {
-        return Err(Error::InvalidFormat(
-            "BMFF has no mdat box to place merkle boxes after".into(),
-        ));
+    let moofs: Vec<usize> = segs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.name() == Name::FourCC(MOOF))
+        .map(|(i, _)| i)
+        .collect();
+    let fragmented = !moofs.is_empty();
+    if let MerkleUpdate::Set(boxes) = updates.merkle() {
+        if fragmented {
+            if boxes.len() != moofs.len() {
+                return Err(Error::InvalidFormat(format!(
+                    "{} merkle boxes for {} moof boxes: one goes before each",
+                    boxes.len(),
+                    moofs.len()
+                )));
+            }
+        } else if last_mdat.is_none() {
+            return Err(Error::InvalidFormat(
+                "BMFF has no mdat box to place merkle boxes after".into(),
+            ));
+        }
     }
 
     let total = src.total_size();
     let mut map = OffsetMap::default();
     let mut ops: Vec<Op<'a>> = Vec::with_capacity(segs.len() + 2);
-    let mut store = MetadataSlot::new(updates.jumbf());
+    let mut store = MetadataSlot::new(updates.c2pa());
     let mut xmp = MetadataSlot::new(updates.xmp());
     let mut preamble_seen = false;
 
-    // A media segment need not have a type box at all. Prefix its first box;
-    // unlike appending, this also works when its final mdat has size zero.
+    // Without a type box, prefix the first box, including a size-zero final mdat.
     if !segs
         .iter()
         .any(|s| matches!(s.name(), Name::FourCC(FTYP | STYP)))
-        && segs.iter().any(|s| s.name() == Name::FourCC(MOOF))
     {
         if !has_store {
             if let Some(d) = store.pending() {
@@ -1695,6 +1735,14 @@ async fn plan<'a>(
     for (i, seg) in segs.iter().enumerate() {
         let id = SegmentId::from_index(i)?;
         let (old_len, end) = (seg.range().len(), seg.range().end());
+        // A fragmented file's merkle box goes in front of its moof.
+        if let (true, MerkleUpdate::Set(boxes)) = (fragmented, updates.merkle()) {
+            if let Some(n) = moofs.iter().position(|&moof| moof == i) {
+                let op = new_merkle(&boxes[n])?;
+                note(&mut map, total, seg.range().offset(), op_len(&op, src)?, 0)?;
+                ops.push(op);
+            }
+        }
         match labels[i] {
             Some(MERKLE) => match updates.merkle() {
                 MerkleUpdate::Keep => ops.push(Op::Copy(id)),
@@ -1727,7 +1775,7 @@ async fn plan<'a>(
                 _ => note(&mut map, total, end, 0, old_len)?,
             },
             // An update box does not survive a new manifest.
-            Some(UPDATE) => match updates.jumbf() {
+            Some(UPDATE) => match updates.c2pa() {
                 MetadataUpdate::Keep => ops.push(Op::Copy(id)),
                 _ => note(&mut map, total, end, 0, old_len)?,
             },
@@ -1761,7 +1809,9 @@ async fn plan<'a>(
                 }
             }
         }
-        if let (Some(i2), MerkleUpdate::Set(boxes)) = (last_mdat, updates.merkle()) {
+        if let (false, Some(i2), MerkleUpdate::Set(boxes)) =
+            (fragmented, last_mdat, updates.merkle())
+        {
             if i2 == i {
                 let mut added = 0u64;
                 for d in boxes {
@@ -1855,7 +1905,7 @@ async fn assemble<'a>(
 ) -> Result<WritePlan<'a>> {
     let map = Arc::new(map);
     let mut b = PlanBuilder::new(src);
-    if let Some(primary) = src.attachment::<HeifPrimary>() {
+    if let Some(primary) = container_api::attachment::<HeifPrimary>(src) {
         b.attach(*primary);
     }
     let open_ended = if with_steps {
@@ -1995,9 +2045,10 @@ fn patched_steps(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::TransferEncoding;
     use std::io::Cursor;
+
+    use super::*;
+    use crate::{testing::c2pa_store, TransferEncoding};
 
     fn boxed(ty: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
@@ -2049,9 +2100,9 @@ mod tests {
         let covered: u64 = s.regions().map(|r| r.range.len()).sum();
         assert_eq!(covered, data.len() as u64);
 
-        let e = s.items_labelled(ItemKind::Jumbf, MANIFEST).next().unwrap();
+        let e = s.items_labelled(ItemKind::C2pa, MANIFEST).next().unwrap();
         assert_eq!(s.read_item(&mut Cursor::new(&data), e).unwrap(), b"STORE");
-        assert!(s.items_labelled(ItemKind::Jumbf, UPDATE).next().is_none());
+        assert!(s.items_labelled(ItemKind::C2pa, UPDATE).next().is_none());
     }
 
     #[test]
@@ -2206,8 +2257,7 @@ mod tests {
 
     // ---- writing ----
 
-    use crate::testing::Conformance;
-    use crate::{Chunk, NullSink};
+    use crate::{testing::Conformance, Chunk, NullSink};
 
     fn full(ty: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
         let mut b = vec![version];
@@ -2247,17 +2297,7 @@ mod tests {
     }
 
     fn rewrite(src: &[u8], u: &Updates) -> Result<Vec<u8>> {
-        let s = parse(&mut Cursor::new(src))?;
-        let mut out = Cursor::new(Vec::new());
-        let dest = s
-            .handler()
-            .write(&s, &mut Cursor::new(src), &mut out, u, &mut NullSink)?;
-        let out = out.into_inner();
-        // The structure returned is the structure of what was written.
-        let again = parse(&mut Cursor::new(&out))?;
-        assert_eq!(dest.segments(), again.segments());
-        assert_eq!(dest.total_size(), out.len() as u64);
-        Ok(out)
+        Ok(crate::testing::rewrite(handler(), src, u)?.0)
     }
 
     fn find(bytes: &[u8], path: &str) -> (u64, u64, u32) {
@@ -2289,11 +2329,11 @@ mod tests {
     #[test]
     fn conforms() {
         let c = Conformance::new(handler())
-            .jumbf(Some(b"STORE".to_vec()))
+            .c2pa(Some(crate::testing::c2pa_store_of_len(64)))
             .updates("merkle", Updates::new().set_merkle(vec![vec![0u8; 8]; 2]))
             .updates(
                 "manifest and no merkle",
-                Updates::new().set_jumbf(b"STORE".to_vec()).remove_merkle(),
+                Updates::new().set_c2pa(b"STORE".to_vec()).remove_merkle(),
             );
         c.check("plain", &media_file(&[], &[], None).0);
         c.check(
@@ -2311,10 +2351,10 @@ mod tests {
     #[test]
     fn manifest_is_inserted_after_ftyp_and_offsets_follow() {
         let (f, e0) = media_file(&[], &[], None);
-        let out = rewrite(&f, &Updates::new().set_jumbf(b"STORE".to_vec())).unwrap();
+        let out = rewrite(&f, &Updates::new().set_c2pa(b"STORE".to_vec())).unwrap();
         let s = parse(&mut Cursor::new(&out)).unwrap();
         assert_eq!(s.segments()[1].name(), Name::FourCC(UUID));
-        let e = s.items_labelled(ItemKind::Jumbf, MANIFEST).next().unwrap();
+        let e = s.items_labelled(ItemKind::C2pa, MANIFEST).next().unwrap();
         assert_eq!(s.read_item(&mut Cursor::new(&out), e).unwrap(), b"STORE");
         let added = (out.len() - f.len()) as u32;
         assert_eq!(added, 8 + 16 + 4 + 9 + 8 + 5);
@@ -2325,33 +2365,33 @@ mod tests {
     #[test]
     fn replacing_in_place_tracks_size_changes() {
         let (f, e0) = media_file(&[], &[], None);
-        let one = rewrite(&f, &Updates::new().set_jumbf(b"STORE".to_vec())).unwrap();
+        let one = rewrite(&f, &Updates::new().set_c2pa(b"STORE".to_vec())).unwrap();
 
         // Smaller: offsets shrink with it, position is kept.
-        let smaller = rewrite(&one, &Updates::new().set_jumbf(b"ST".to_vec())).unwrap();
+        let smaller = rewrite(&one, &Updates::new().set_c2pa(b"ST".to_vec())).unwrap();
         assert_eq!(smaller.len(), one.len() - 3);
         assert_eq!(stco_entry(&smaller), e0 + 47);
         assert!(media_at(&smaller, stco_entry(&smaller)));
 
         // Same size: only the payload differs and nothing is rewritten.
-        let same = rewrite(&one, &Updates::new().set_jumbf(b"STORX".to_vec())).unwrap();
+        let same = rewrite(&one, &Updates::new().set_c2pa(b"STORX".to_vec())).unwrap();
         assert_eq!(same.len(), one.len());
         assert_eq!(stco_entry(&same), stco_entry(&one));
         let diff: Vec<_> = (0..one.len()).filter(|&i| one[i] != same[i]).collect();
         assert_eq!(diff.len(), 1);
 
         // Removing restores the original file.
-        assert_eq!(rewrite(&one, &Updates::new().remove_jumbf()).unwrap(), f);
+        assert_eq!(rewrite(&one, &Updates::new().remove_c2pa()).unwrap(), f);
     }
 
     #[test]
     fn re_signing_drops_the_update_box() {
         let (f, e0) = media_file(&[c2pa_box(ORIGINAL, b"A")], &[c2pa_box(UPDATE, b"U")], None);
-        let out = rewrite(&f, &Updates::new().set_jumbf(b"NEW".to_vec())).unwrap();
+        let out = rewrite(&f, &Updates::new().set_c2pa(b"NEW".to_vec())).unwrap();
         let s = parse(&mut Cursor::new(&out)).unwrap();
-        assert_eq!(s.items_labelled(ItemKind::Jumbf, UPDATE).count(), 0);
-        assert_eq!(s.items_labelled(ItemKind::Jumbf, ORIGINAL).count(), 0);
-        assert_eq!(s.items_labelled(ItemKind::Jumbf, MANIFEST).count(), 1);
+        assert_eq!(s.items_labelled(ItemKind::C2pa, UPDATE).count(), 0);
+        assert_eq!(s.items_labelled(ItemKind::C2pa, ORIGINAL).count(), 0);
+        assert_eq!(s.items_labelled(ItemKind::C2pa, MANIFEST).count(), 1);
         // "NEW" is two bytes longer than "A" in a box of the same shape.
         assert_eq!(stco_entry(&out), e0 + 2);
         assert!(media_at(&out, stco_entry(&out)));
@@ -2359,27 +2399,26 @@ mod tests {
 
     #[test]
     fn a_new_manifest_needs_a_decision_about_merkle_boxes() {
-        let (m1, m2) = (jman("m1", b"1"), jman("m2", b"2"));
-        let first = jstore(std::slice::from_ref(&m1));
+        let (m1, m2) = (b"m1: 1".to_vec(), b"m2: 2".to_vec());
+        let first = c2pa_store(&[&m1]);
         let (f, _) = media_file(
             &[c2pa_box(MANIFEST, &first)],
             &[c2pa_box(MERKLE, b"D")],
             None,
         );
         assert_eq!(rewrite(&f, &Updates::new()).unwrap(), f);
-        assert!(rewrite(&f, &Updates::new().set_jumbf(b"B".to_vec())).is_err());
-        let removed =
-            rewrite(&f, &Updates::new().set_jumbf(b"B".to_vec()).remove_merkle()).unwrap();
+        assert!(rewrite(&f, &Updates::new().set_c2pa(b"B".to_vec())).is_err());
+        let removed = rewrite(&f, &Updates::new().set_c2pa(b"B".to_vec()).remove_merkle()).unwrap();
         let s = parse(&mut Cursor::new(&removed)).unwrap();
         assert_eq!(s.items_labelled(ItemKind::Other, MERKLE).count(), 0);
 
         // An update manifest leaves the merkle boxes alone, and cannot change them.
-        let extended = jstore(&[m1, m2]);
-        let keep = rewrite(&f, &Updates::new().set_jumbf(extended.clone()).as_update()).unwrap();
+        let extended = c2pa_store(&[&m1, &m2]);
+        let keep = rewrite(&f, &Updates::new().set_c2pa(extended.clone()).as_update()).unwrap();
         let s = parse(&mut Cursor::new(&keep)).unwrap();
         assert_eq!(merkle_payloads(&s, &keep), vec![b"D".to_vec()]);
         let u = Updates::new()
-            .set_jumbf(extended)
+            .set_c2pa(extended)
             .as_update()
             .remove_merkle();
         assert!(rewrite(&f, &u).is_err());
@@ -2456,6 +2495,7 @@ mod tests {
                     .collect();
                 Ok(())
             }
+
             fn chunk(&mut self, c: Chunk<'_>) -> Result<()> {
                 if c.role == Role::Payload && self.mdat.contains(&c.segment.index()) {
                     self.sum += c.data.iter().map(|&b| b as u64).sum::<u64>();
@@ -2474,8 +2514,7 @@ mod tests {
             seen: 0,
         };
         let u = Updates::new().set_merkle(vec![vec![0u8; 8]]);
-        let dest = src
-            .handler()
+        let dest = container_api::handler(&src)
             .write(&src, &mut Cursor::new(&f), &mut out, &u, &mut sink)
             .unwrap();
         assert_eq!(sink.seen, 5);
@@ -2496,7 +2535,7 @@ mod tests {
     fn merkle_and_manifest_together_keep_offsets_right() {
         let (f, e0) = media_file(&[], &[], None);
         let u = Updates::new()
-            .set_jumbf(b"STORE".to_vec())
+            .set_c2pa(b"STORE".to_vec())
             .set_merkle(vec![vec![7u8; 6]; 2]);
         let out = rewrite(&f, &u).unwrap();
         let s = parse(&mut Cursor::new(&out)).unwrap();
@@ -2526,7 +2565,7 @@ mod tests {
         // Nothing after it: the header is left as it was.
         let kept = rewrite(&f, &Updates::new()).unwrap();
         assert_eq!(kept, f);
-        let manifest_first = rewrite(&f, &Updates::new().set_jumbf(b"STORE".to_vec())).unwrap();
+        let manifest_first = rewrite(&f, &Updates::new().set_c2pa(b"STORE".to_vec())).unwrap();
         let at = ftyp().len() + manifest_first.len() - f.len();
         assert_eq!(be32(&manifest_first, at as u64), 0);
     }
@@ -2568,13 +2607,13 @@ mod tests {
     fn offset_tables_are_a_relocation_step_not_a_copy() {
         let (f, _) = media_file(&[], &[], None);
         let s = parse(&mut Cursor::new(&f)).unwrap();
-        let u = Updates::new().set_jumbf(b"STORE".to_vec());
+        let u = Updates::new().set_c2pa(b"STORE".to_vec());
         let plan = s.write_plan(&mut Cursor::new(&f), &u).unwrap();
         crate::plan::validate(&plan, f.len() as u64).unwrap();
         let tables: Vec<_> = plan
             .steps()
             .iter()
-            .filter(|st| matches!(st, crate::Step::Relocate { .. }))
+            .filter(|st| matches!(st, container_api::Step::Relocate { .. }))
             .collect();
         assert_eq!(tables.len(), 1);
         // Planning the structure alone does not read the tables.
@@ -2605,7 +2644,7 @@ mod tests {
         let both = rewrite(
             &f,
             &Updates::new()
-                .set_jumbf(b"S".to_vec())
+                .set_c2pa(b"S".to_vec())
                 .set_xmp(b"<x/>".to_vec()),
         )
         .unwrap();
@@ -2616,60 +2655,114 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(s.segments()[1].kind(), SegmentKind::Metadata);
-        assert_eq!(held(1).kind(), ItemKind::Jumbf);
+        assert_eq!(held(1).kind(), ItemKind::C2pa);
         assert_eq!(held(2).kind(), ItemKind::Xmp);
         assert!(media_at(&both, stco_entry(&both)));
     }
 
     #[test]
-    fn no_ftyp_means_nowhere_to_insert() {
+    fn metadata_without_ftyp_is_inserted_at_start_and_offsets_follow() {
+        let mut body = 1u32.to_be_bytes().to_vec();
+        body.extend_from_slice(&0u32.to_be_bytes());
+        let media_offset = (moov_with(&full(b"stco", 0, 0, &body)).len() + 8) as u32;
+        body[4..].copy_from_slice(&media_offset.to_be_bytes());
+        let f = file(&[
+            moov_with(&full(b"stco", 0, 0, &body)),
+            boxed(b"mdat", b"MEDIA"),
+        ]);
+        let updates = Updates::new()
+            .set_c2pa(b"STORE".to_vec())
+            .set_xmp(b"<x/>".to_vec());
+        let out = rewrite(&f, &updates).unwrap();
+        let s = parse(&mut Cursor::new(&out)).unwrap();
+
+        assert_eq!(s.segments()[0].name(), Name::FourCC(UUID));
+        assert_eq!(s.segments()[1].name(), Name::FourCC(UUID));
+        assert_eq!(s.segments()[2].name(), Name::FourCC(*b"moov"));
+        assert_eq!(
+            s.read_item(
+                &mut Cursor::new(&out),
+                s.items_labelled(ItemKind::C2pa, MANIFEST).next().unwrap()
+            )
+            .unwrap(),
+            b"STORE"
+        );
+        assert_eq!(
+            s.read_item(
+                &mut Cursor::new(&out),
+                s.require_item(ItemKind::Xmp).unwrap()
+            )
+            .unwrap(),
+            b"<x/>"
+        );
+
+        let added = (out.len() - f.len()) as u32;
+        assert_eq!(stco_entry(&out), media_offset + added);
+        assert!(media_at(&out, stco_entry(&out)));
+
+        let replaced = rewrite(
+            &out,
+            &Updates::new()
+                .set_c2pa(b"REPLACED".to_vec())
+                .set_xmp(b"<longer/>".to_vec()),
+        )
+        .unwrap();
+        let replaced_structure = parse(&mut Cursor::new(&replaced)).unwrap();
+        assert_eq!(
+            replaced_structure
+                .read_item(
+                    &mut Cursor::new(&replaced),
+                    replaced_structure
+                        .items_labelled(ItemKind::C2pa, MANIFEST)
+                        .next()
+                        .unwrap()
+                )
+                .unwrap(),
+            b"REPLACED"
+        );
+        assert_eq!(
+            replaced_structure
+                .read_item(
+                    &mut Cursor::new(&replaced),
+                    replaced_structure.require_item(ItemKind::Xmp).unwrap()
+                )
+                .unwrap(),
+            b"<longer/>"
+        );
+        assert!(media_at(&replaced, stco_entry(&replaced)));
+        assert_eq!(
+            rewrite(&replaced, &Updates::new().remove_c2pa().remove_xmp()).unwrap(),
+            f
+        );
+    }
+
+    #[test]
+    fn no_ftyp_without_updates_is_unchanged() {
         let f = file(&[boxed(b"free", b"")]);
-        assert!(rewrite(&f, &Updates::new().set_jumbf(b"S".to_vec())).is_err());
         assert_eq!(rewrite(&f, &Updates::new()).unwrap(), f);
     }
 
     #[test]
     fn offsets_that_cannot_move_are_errors() {
         // 32-bit chunk offset that would pass 4 GiB.
-        let (f, _) = media_file(&[], &[], Some(0xFFFF_FFF8));
-        assert!(rewrite(&f, &Updates::new().set_jumbf(b"S".to_vec())).is_err());
+        let (f, _) = media_file(&[], &[], Some(0xffff_fff8));
+        assert!(rewrite(&f, &Updates::new().set_c2pa(b"S".to_vec())).is_err());
 
         // A table claiming more entries than its box holds.
-        let mut body = 0xFFFF_FFFFu32.to_be_bytes().to_vec();
+        let mut body = 0xffff_ffffu32.to_be_bytes().to_vec();
         body.extend_from_slice(&[0u8; 4]);
         let f = file(&[
             ftyp(),
             moov_with(&full(b"stco", 0, 0, &body)),
             boxed(b"mdat", b"MEDIA"),
         ]);
-        assert!(rewrite(&f, &Updates::new().set_jumbf(b"S".to_vec())).is_err());
-    }
-
-    fn jstore(children: &[Vec<u8>]) -> Vec<u8> {
-        let mut d = vec![7u8; 16];
-        d.push(3);
-        d.extend_from_slice(b"c2pa\0");
-        let mut body = boxed(b"jumd", &d);
-        for c in children {
-            body.extend_from_slice(c);
-        }
-        boxed(b"jumb", &body)
-    }
-
-    fn jman(label: &str, data: &[u8]) -> Vec<u8> {
-        let mut d = vec![1u8; 16];
-        d.push(3);
-        d.extend_from_slice(label.as_bytes());
-        d.push(0);
-        let mut body = boxed(b"jumd", &d);
-        body.extend_from_slice(&boxed(b"json", data));
-        boxed(b"jumb", &body)
+        assert!(rewrite(&f, &Updates::new().set_c2pa(b"S".to_vec())).is_err());
     }
 
     fn payload_of(bytes: &[u8], label: &str) -> Option<Vec<u8>> {
         let s = parse(&mut Cursor::new(bytes)).unwrap();
         let found = s
-            .items_labelled(ItemKind::Jumbf, label)
+            .items_labelled(ItemKind::C2pa, label)
             .next()
             .map(|e| s.read_item(&mut Cursor::new(bytes), e).unwrap());
         found
@@ -2677,14 +2770,12 @@ mod tests {
 
     #[test]
     fn an_update_keeps_the_manifest_as_original_and_adds_an_update_box() {
-        let (m1, m2) = (jman("m1", b"1"), jman("m2", b"2"));
-        let first = jstore(std::slice::from_ref(&m1));
+        let (m1, m2) = (b"m1: 1".to_vec(), b"m2: 2".to_vec());
+        let first = c2pa_store(&[&m1]);
         let (f, e0) = media_file(&[c2pa_box(MANIFEST, &first)], &[], None);
         let out = rewrite(
             &f,
-            &Updates::new()
-                .set_jumbf(jstore(&[m1, m2.clone()]))
-                .as_update(),
+            &Updates::new().set_c2pa(c2pa_store(&[&m1, &m2])).as_update(),
         )
         .unwrap();
 
@@ -2692,7 +2783,7 @@ mod tests {
         let mut expect = f.clone();
         let at = expect.windows(9).position(|w| w == b"manifest\0").unwrap();
         expect[at..at + 8].copy_from_slice(b"original");
-        expect.extend_from_slice(&c2pa_box(UPDATE, &jstore(&[m2])));
+        expect.extend_from_slice(&c2pa_box(UPDATE, &c2pa_store(&[&m2])));
         assert_eq!(out, expect);
 
         assert_eq!(payload_of(&out, ORIGINAL).unwrap(), first);
@@ -2701,26 +2792,49 @@ mod tests {
     }
 
     #[test]
+    fn signing_an_update_fills_the_placeholder_of_the_update_store() {
+        let (m1, m2) = (b"m1: 1".to_vec(), b"m2: 2".to_vec());
+        let (f, _) = media_file(
+            &[
+                c2pa_box(ORIGINAL, &c2pa_store(&[&m1])),
+                c2pa_box(UPDATE, &c2pa_store(&[&m2])),
+            ],
+            &[],
+            None,
+        );
+        let s = parse(&mut Cursor::new(&f)).unwrap();
+        let signed = c2pa_store(&[&m1, b"m2: x"]);
+        let mut out = Cursor::new(f.clone());
+        s.patch_c2pa_store(&mut out, &signed).unwrap();
+        let out = out.into_inner();
+        assert_eq!(payload_of(&out, UPDATE).unwrap(), c2pa_store(&[b"m2: x"]));
+        assert_eq!(payload_of(&out, ORIGINAL).unwrap(), c2pa_store(&[&m1]));
+
+        // The original cannot change.
+        let mut untouched = Cursor::new(f.clone());
+        let changed = c2pa_store(&[b"m1: x", &m2]);
+        assert!(matches!(
+            s.patch_c2pa_store(&mut untouched, &changed),
+            Err(Error::UnsupportedFeature(_))
+        ));
+        assert_eq!(untouched.into_inner(), f);
+    }
+
+    #[test]
     fn later_updates_replace_the_update_store() {
-        let (m1, m2, m3) = (jman("m1", b"1"), jman("m2", b"2"), jman("m3", b"3"));
+        let (m1, m2, m3) = (b"m1: 1".to_vec(), b"m2: 2".to_vec(), b"m3: 3".to_vec());
         for before_moov in [false, true] {
-            let update = c2pa_box(UPDATE, &jstore(std::slice::from_ref(&m2)));
-            let original = c2pa_box(ORIGINAL, &jstore(std::slice::from_ref(&m1)));
+            let update = c2pa_box(UPDATE, &c2pa_store(&[&m2]));
+            let original = c2pa_box(ORIGINAL, &c2pa_store(&[&m1]));
             let (f, _) = if before_moov {
                 media_file(&[original, update], &[], None)
             } else {
                 media_file(&[original], &[update], None)
             };
-            let full = jstore(&[m1.clone(), m2.clone(), m3.clone()]);
-            let out = rewrite(&f, &Updates::new().set_jumbf(full).as_update()).unwrap();
-            assert_eq!(
-                payload_of(&out, UPDATE).unwrap(),
-                jstore(&[m2.clone(), m3.clone()])
-            );
-            assert_eq!(
-                payload_of(&out, ORIGINAL).unwrap(),
-                jstore(std::slice::from_ref(&m1))
-            );
+            let full = c2pa_store(&[&m1, &m2, &m3]);
+            let out = rewrite(&f, &Updates::new().set_c2pa(full).as_update()).unwrap();
+            assert_eq!(payload_of(&out, UPDATE).unwrap(), c2pa_store(&[&m2, &m3]));
+            assert_eq!(payload_of(&out, ORIGINAL).unwrap(), c2pa_store(&[&m1]));
             // An update box ahead of the media moves it; the offsets follow.
             assert!(
                 media_at(&out, stco_entry(&out)),
@@ -2728,12 +2842,12 @@ mod tests {
             );
 
             // A manifest being signed replaces its placeholder in the update store.
-            let m3b = jman("m3", b"three, signed");
-            let full = jstore(&[m1.clone(), m2.clone(), m3b.clone()]);
-            let again = rewrite(&out, &Updates::new().set_jumbf(full).as_update()).unwrap();
+            let m3b = b"m3: three, signed".to_vec();
+            let full = c2pa_store(&[&m1, &m2, &m3b]);
+            let again = rewrite(&out, &Updates::new().set_c2pa(full).as_update()).unwrap();
             assert_eq!(
                 payload_of(&again, UPDATE).unwrap(),
-                jstore(&[m2.clone(), m3b])
+                c2pa_store(&[&m2, &m3b])
             );
             assert!(media_at(&again, stco_entry(&again)));
         }
@@ -2741,79 +2855,46 @@ mod tests {
 
     #[test]
     fn an_update_that_is_not_an_extension_is_written_as_a_whole() {
-        let (m1, m2, m3) = (jman("m1", b"1"), jman("m2", b"2"), jman("m3", b"3"));
+        let (m1, m2, m3) = (b"m1: 1".to_vec(), b"m2: 2".to_vec(), b"m3: 3".to_vec());
 
         // Nothing to update.
         let (clean, _) = media_file(&[], &[], None);
-        let full = jstore(std::slice::from_ref(&m1));
-        let out = rewrite(&clean, &Updates::new().set_jumbf(full.clone()).as_update()).unwrap();
+        let full = c2pa_store(&[&m1]);
+        let out = rewrite(&clean, &Updates::new().set_c2pa(full.clone()).as_update()).unwrap();
         assert_eq!(payload_of(&out, MANIFEST).unwrap(), full);
 
         // The existing manifests changed (redaction): the whole store is written,
         // and the old update store is gone.
         let (f, _) = media_file(
             &[
-                c2pa_box(ORIGINAL, &jstore(std::slice::from_ref(&m1))),
-                c2pa_box(UPDATE, &jstore(std::slice::from_ref(&m2))),
+                c2pa_box(ORIGINAL, &c2pa_store(&[&m1])),
+                c2pa_box(UPDATE, &c2pa_store(&[&m2])),
             ],
             &[],
             None,
         );
-        let edited = jstore(&[jman("m1", b"redacted"), m2, m3]);
-        let out = rewrite(&f, &Updates::new().set_jumbf(edited.clone()).as_update()).unwrap();
+        let edited = c2pa_store(&[b"m1: redacted", &m2, &m3]);
+        let out = rewrite(&f, &Updates::new().set_c2pa(edited.clone()).as_update()).unwrap();
         assert_eq!(payload_of(&out, MANIFEST).unwrap(), edited);
         assert!(payload_of(&out, ORIGINAL).is_none());
         assert!(payload_of(&out, UPDATE).is_none());
         assert!(media_at(&out, stco_entry(&out)));
 
         // Set after update clears the hint.
-        let (f, _) = media_file(
-            &[c2pa_box(MANIFEST, &jstore(std::slice::from_ref(&m1)))],
-            &[],
-            None,
-        );
-        let extended = jstore(&[m1.clone(), jman("m9", b"9")]);
-        let plain = Updates::new().set_jumbf(extended.clone());
+        let (f, _) = media_file(&[c2pa_box(MANIFEST, &c2pa_store(&[&m1]))], &[], None);
+        let extended = c2pa_store(&[&m1, b"m9: 9"]);
+        let plain = Updates::new().set_c2pa(extended.clone());
         let out = rewrite(&f, &plain).unwrap();
         assert!(payload_of(&out, ORIGINAL).is_none());
         assert_eq!(payload_of(&out, MANIFEST).unwrap(), extended);
         // Without the hint a pure extension is a standard manifest, not an update;
-        // a later set_jumbf also clears it.
+        // a later set_c2pa also clears it.
         let cleared = Updates::new()
-            .set_jumbf(extended.clone())
+            .set_c2pa(extended.clone())
             .as_update()
-            .set_jumbf(extended.clone());
+            .set_c2pa(extended.clone());
         let out = rewrite(&f, &cleared).unwrap();
         assert!(payload_of(&out, ORIGINAL).is_none());
-    }
-
-    #[test]
-    fn a_placeholder_is_filled_in_place_at_exactly_its_size() {
-        let placeholder = vec![0u8; 40];
-        let (f, e0) = media_file(&[c2pa_box(MANIFEST, &placeholder)], &[], None);
-        let s = parse(&mut Cursor::new(&f)).unwrap();
-        let e = s.items_labelled(ItemKind::Jumbf, MANIFEST).next().unwrap();
-        let range = e.extents().next().unwrap().range();
-
-        let signed: Vec<u8> = (1..=40u8).collect();
-        let mut cur = Cursor::new(f.clone());
-        s.patch_exact(&mut cur, e, &signed).unwrap();
-        let out = cur.into_inner();
-
-        // Only the payload changed: same length, same offsets, same everything else.
-        assert_eq!(out.len(), f.len());
-        let (a, b) = (range.offset() as usize, range.end() as usize);
-        assert_eq!(&out[a..b], &signed[..]);
-        assert_eq!(&out[..a], &f[..a]);
-        assert_eq!(&out[b..], &f[b..]);
-        assert_eq!(stco_entry(&out), e0);
-
-        // A different size is an error and leaves the file alone.
-        for bad in [&signed[..39], &[signed.clone(), vec![0]].concat()[..]] {
-            let mut cur = Cursor::new(f.clone());
-            assert!(s.patch_exact(&mut cur, e, bad).is_err());
-            assert_eq!(cur.into_inner(), f);
-        }
     }
 
     const EXIF_ITEM: &[u8] = b"\0\0\0\x06Exif\0\0II*\0\x08\0\0\0";
@@ -2912,7 +2993,7 @@ mod tests {
             let s = parse(&mut Cursor::new(&f)).unwrap();
             let (s, f) = if write {
                 // The media type is carried through a write that moves the item.
-                let out = rewrite(&f, &Updates::new().set_jumbf(b"STORE".to_vec())).unwrap();
+                let out = rewrite(&f, &Updates::new().set_c2pa(b"STORE".to_vec())).unwrap();
                 (parse(&mut Cursor::new(&out)).unwrap(), out)
             } else {
                 (s, f)
@@ -2955,13 +3036,12 @@ mod tests {
         let f = heif(EXIF_ITEM, THUMB);
         let s = parse(&mut Cursor::new(&f)).unwrap();
         let mut out = Cursor::new(Vec::new());
-        let dest = s
-            .handler()
+        let dest = container_api::handler(&s)
             .write(
                 &s,
                 &mut Cursor::new(&f),
                 &mut out,
-                &Updates::new().set_jumbf(b"STORE".to_vec()),
+                &Updates::new().set_c2pa(b"STORE".to_vec()),
                 &mut NullSink,
             )
             .unwrap();
@@ -2983,7 +3063,10 @@ mod tests {
             item(&dest, &out, ItemKind::EmbeddedAsset)
         );
         // Native identifiers and relations are carried too.
-        assert_eq!(thumb(&dest).unwrap().info(), thumb(&again).unwrap().info());
+        assert_eq!(
+            container_api::item_info(thumb(&dest).unwrap()),
+            container_api::item_info(thumb(&again).unwrap())
+        );
     }
 
     #[test]
@@ -2997,7 +3080,7 @@ mod tests {
         // A meta box that is not HEIF items at all.
         let junk = file(&[
             ftyp(),
-            boxed(b"meta", &[0, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF, 1, 2, 3]),
+            boxed(b"meta", &[0, 0, 0, 0, 0xde, 0xad, 0xbe, 0xef, 1, 2, 3]),
             boxed(b"mdat", b"x"),
         ]);
         let s = parse(&mut Cursor::new(&junk)).unwrap();
@@ -3206,7 +3289,7 @@ mod tests {
     #[cfg(feature = "flate")]
     #[test]
     fn compressed_xmp_items_are_decoded() {
-        use crate::transfer::compress::{raw_deflate, zlib};
+        use crate::testing::compress::{raw_deflate, zlib};
         // libheif writes zlib data labelled `deflate` in one path; both decode.
         for stored in [raw_deflate(PRIMARY_XMP), zlib(PRIMARY_XMP)] {
             let f = heif_with_encoded_xmp(b"deflate", &stored);
@@ -3223,7 +3306,7 @@ mod tests {
 
     #[test]
     fn brotli_xmp_items_are_identified_and_need_the_feature() {
-        let stored = crate::transfer::brotli_stored(PRIMARY_XMP);
+        let stored = crate::testing::brotli_stored(PRIMARY_XMP);
         let f = heif_with_encoded_xmp(b"br", &stored);
         let s = parse(&mut Cursor::new(&f)).unwrap();
         let e = s.require_item(ItemKind::Xmp).unwrap();
@@ -3280,14 +3363,17 @@ mod tests {
         for updates in [
             Updates::new().set_xmp(b"<new/>".to_vec()),
             Updates::new().remove_xmp(),
-            Updates::new().set_jumbf(b"STORE".to_vec()),
+            Updates::new().set_c2pa(b"STORE".to_vec()),
         ] {
             let out = rewrite(&f, &updates).unwrap();
             let s = parse(&mut Cursor::new(&out)).unwrap();
             // Every HEIF item survives with the same identity and bytes.
             for e in src.items() {
                 let id = e.native_id().unwrap();
-                assert_eq!(by_id(&s, id).info(), e.info());
+                assert_eq!(
+                    container_api::item_info(by_id(&s, id)),
+                    container_api::item_info(e)
+                );
                 assert_eq!(
                     s.read_item(&mut Cursor::new(&out), by_id(&s, id)).unwrap(),
                     src.read_item(&mut Cursor::new(&f), e).unwrap()
@@ -3344,7 +3430,7 @@ mod tests {
         };
         let media = (build(0).len() - 5) as u32;
         let f = build(media);
-        let out = rewrite(&f, &Updates::new().set_jumbf(b"STORE".to_vec())).unwrap();
+        let out = rewrite(&f, &Updates::new().set_c2pa(b"STORE".to_vec())).unwrap();
         let (off, _, hl) = find(&out, "/meta/iloc");
         let v = be32(&out, off + hl as u64 + 4 + 10);
         assert_eq!(v, media + 50);
@@ -3375,7 +3461,7 @@ mod tests {
         let base = FRAGMENT_BASE;
         let f = fragmented();
 
-        let out = rewrite(&f, &Updates::new().set_jumbf(b"STORE".to_vec())).unwrap();
+        let out = rewrite(&f, &Updates::new().set_c2pa(b"STORE".to_vec())).unwrap();
         let moof_at = find(&out, "/moof").0;
         assert_eq!(moof_at, base + 50);
         let (off, _, hl) = find(&out, "/moof/traf/tfhd");
@@ -3409,10 +3495,10 @@ mod tests {
                 |mut io| async move { build_patch(&mut io, &c, &map, Some(0)).await },
             )
         };
-        let Some(Patch::Bytes { data, .. }) = run(i32::MAX as i64 - 8).unwrap() else {
-            panic!("expected a signed offset patch");
-        };
-        assert_eq!(data, i32::MAX.to_be_bytes());
+        assert!(matches!(
+            run(i32::MAX as i64 - 8).unwrap().unwrap(),
+            Patch::Bytes { data, .. } if data == i32::MAX.to_be_bytes()
+        ));
         assert!(run(i32::MAX as i64 - 7).is_err());
         assert!(track_run_target(0, -1, 0).is_err());
         assert_eq!(track_run_target(1, -1, 0).unwrap(), 0);
@@ -3444,5 +3530,133 @@ mod tests {
             assert!(run(u32::MAX as i64 - 8).is_ok());
             assert_eq!(run(u32::MAX as i64 - 7).is_ok(), version == 1);
         }
+    }
+    fn moof_at(base: u64) -> Vec<u8> {
+        let mut tfhd = 1u32.to_be_bytes().to_vec();
+        tfhd.extend_from_slice(&base.to_be_bytes());
+        boxed(b"moof", &boxed(b"traf", &full(b"tfhd", 0, 1, &tfhd)))
+    }
+
+    /// A flat fragmented file of two `moof`/`mdat` pairs, each `moof` recording its
+    /// own offset.
+    fn two_fragments() -> Vec<u8> {
+        let pair = moof_at(0).len() as u64 + boxed(b"mdat", b"MEDIA").len() as u64;
+        file(&[
+            ftyp(),
+            moof_at(FRAGMENT_BASE),
+            boxed(b"mdat", b"MEDIA"),
+            moof_at(FRAGMENT_BASE + pair),
+            boxed(b"mdat", b"MEDIA"),
+        ])
+    }
+
+    /// The end of each merkle box, the offset of each `moof` and the base data
+    /// offset each `moof`'s `tfhd` records.
+    fn merkle_ends_moofs_and_bases(out: &[u8]) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+        let s = parse(&mut Cursor::new(out)).unwrap();
+        let ends = s
+            .items_labelled(ItemKind::Other, MERKLE)
+            .map(|e| {
+                s.segment(e.extents().next().unwrap().segment())
+                    .unwrap()
+                    .range()
+                    .end()
+            })
+            .collect();
+        let walked = walk_paths(&s, out);
+        let at = |path: &str| -> Vec<u64> {
+            walked
+                .iter()
+                .filter(|(p, _, _)| p == path)
+                .map(|&(_, offset, _)| offset)
+                .collect()
+        };
+        let bases = at("/moof/traf/tfhd")
+            .into_iter()
+            .map(|off| u64::from_be_bytes(out[(off + 16) as usize..][..8].try_into().unwrap()))
+            .collect();
+        (ends, at("/moof"), bases)
+    }
+
+    #[test]
+    fn a_merkle_box_precedes_the_moof_of_a_fragment() {
+        let out = rewrite(
+            &fragmented(),
+            &Updates::new().set_merkle(vec![vec![7u8; 6]]),
+        )
+        .unwrap();
+        let s = parse(&mut Cursor::new(&out)).unwrap();
+        assert_eq!(merkle_payloads(&s, &out), vec![vec![7u8; 6]]);
+        let (ends, moofs, bases) = merkle_ends_moofs_and_bases(&out);
+        // Right before the moof, which has moved, as everything that records it.
+        assert_eq!(ends, moofs);
+        assert!(moofs[0] > FRAGMENT_BASE);
+        assert_eq!(bases, moofs);
+        let (off, _, hl) = find(&out, "/mfra/tfra");
+        assert_eq!(be32(&out, off + hl as u64 + 4 + 12 + 4) as u64, moofs[0]);
+    }
+
+    #[test]
+    fn a_merkle_box_precedes_each_moof_of_a_flat_fragmented_file() {
+        let out = rewrite(
+            &two_fragments(),
+            &Updates::new().set_merkle(vec![vec![1u8; 4], vec![2u8; 4]]),
+        )
+        .unwrap();
+        let s = parse(&mut Cursor::new(&out)).unwrap();
+        assert_eq!(merkle_payloads(&s, &out), vec![vec![1u8; 4], vec![2u8; 4]]);
+        let (ends, moofs, bases) = merkle_ends_moofs_and_bases(&out);
+        assert_eq!(ends, moofs);
+        assert_eq!(moofs.len(), 2);
+        assert_eq!(bases, moofs);
+    }
+
+    #[test]
+    fn fragmented_merkle_boxes_need_one_payload_per_moof() {
+        for payloads in [vec![], vec![vec![0u8; 4]], vec![vec![0u8; 4]; 3]] {
+            let n = payloads.len();
+            let result = rewrite(&two_fragments(), &Updates::new().set_merkle(payloads));
+            assert!(result.is_err(), "{n} payloads for two moof boxes");
+        }
+    }
+
+    #[test]
+    fn fragmented_merkle_boxes_are_replaced_and_removed_in_place() {
+        let first = rewrite(
+            &two_fragments(),
+            &Updates::new().set_merkle(vec![vec![1u8; 4], vec![2u8; 4]]),
+        )
+        .unwrap();
+        // A new set replaces the old, of a different size, and stays in front.
+        let second = rewrite(
+            &first,
+            &Updates::new().set_merkle(vec![vec![3u8; 9], vec![4u8; 9]]),
+        )
+        .unwrap();
+        let s = parse(&mut Cursor::new(&second)).unwrap();
+        assert_eq!(
+            merkle_payloads(&s, &second),
+            vec![vec![3u8; 9], vec![4u8; 9]]
+        );
+        let (ends, moofs, bases) = merkle_ends_moofs_and_bases(&second);
+        assert_eq!((&ends, &bases), (&moofs, &moofs));
+
+        let removed = rewrite(&second, &Updates::new().remove_merkle()).unwrap();
+        assert_eq!(removed, two_fragments());
+    }
+
+    #[test]
+    fn a_manifest_and_fragment_merkle_boxes_keep_offsets_right() {
+        let out = rewrite(
+            &two_fragments(),
+            &Updates::new()
+                .set_c2pa(b"STORE".to_vec())
+                .set_merkle(vec![vec![1u8; 4], vec![2u8; 4]]),
+        )
+        .unwrap();
+        let (ends, moofs, bases) = merkle_ends_moofs_and_bases(&out);
+        assert_eq!((&ends, &bases), (&moofs, &moofs));
+        let s = parse(&mut Cursor::new(&out)).unwrap();
+        assert!(s.c2pa_item().unwrap().is_some());
     }
 }

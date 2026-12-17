@@ -14,9 +14,11 @@
 //! Streaming observation: a [`Sink`] sees every byte of an asset, in order, as it
 //! is written ([`Structure::write`]) or read ([`Structure::read`]).
 
-use crate::error::Result;
-use crate::segment::Role;
-use crate::structure::{SegmentId, Structure};
+use crate::{
+    error::Result,
+    segment::Role,
+    structure::{SegmentId, Structure},
+};
 
 /// A run of bytes, borrowed from the buffer being read or written. No copy is made.
 #[derive(Debug, Clone, Copy)]
@@ -49,7 +51,8 @@ impl<'a> Chunk<'a> {
 /// Every byte the sink wants is delivered exactly once, in order, tagged with
 /// its segment and role. The sink decides what the bytes mean; asset-io attaches
 /// no hashing semantics to them. Return [`Error::UserCanceled`](crate::Error::UserCanceled) from `chunk` to
-/// stop the operation.
+/// stop the operation, or [`Error::callback`](crate::Error::callback) to stop it
+/// with an error of your own, which the operation returns unchanged.
 pub trait Sink {
     /// Called once before any bytes, with the complete structure of the asset being
     /// read or of the output being written.
@@ -75,6 +78,7 @@ impl Sink for NullSink {
     fn wants(&self, _: &crate::segment::Segment, _: Role) -> bool {
         false
     }
+
     fn chunk(&mut self, _: Chunk<'_>) -> Result<()> {
         Ok(())
     }

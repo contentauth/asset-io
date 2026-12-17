@@ -17,14 +17,41 @@
 
 #![cfg(all(feature = "jpeg", feature = "png", feature = "bmff", feature = "riff"))]
 
-use asset_io::{
-    Action, Chunk, HandlerRegistry, NullSink, Progress, ReadRequest, Result, Structure, Task,
-    Updates,
+use std::{
+    io::{Cursor, SeekFrom},
+    path::{Path, PathBuf},
 };
-use std::io::{Cursor, SeekFrom};
-use std::path::{Path, PathBuf};
-use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+
+use asset_io::{
+    execute::Action,
+    task::{Progress, ReadRequest, Task},
+    testing::c2pa_store_of_len,
+    Asset, Chunk, HandlerRegistry, NullSink, Result, Structure, Updates,
+};
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
+};
+
+#[cfg(all(feature = "zip", feature = "tokio"))]
+#[tokio::test(flavor = "current_thread")]
+async fn ready_zip_memory_reads_still_allow_other_tasks_to_run() {
+    let bytes = include_bytes!("fixtures/zip_reference.zip");
+    let ran = std::cell::Cell::new(false);
+    let parse = async {
+        let task = Task::new(bytes.len() as u64, |io| {
+            asset_io::containers::zip::handler().parse_async(io)
+        });
+        asset_io::tokio::run(task, &mut Cursor::new(bytes))
+            .await
+            .unwrap();
+        assert!(ran.get());
+    };
+    let peer = async {
+        ran.set(true);
+    };
+    tokio::join!(biased; parse, peer);
+}
 
 fn fixture(name: &str) -> Option<PathBuf> {
     let mut p = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -47,6 +74,7 @@ async fn drive<T>(mut task: Task<'_, T>, file: &mut File) -> Result<T> {
         match task.resume()? {
             Progress::Read(req) => serve(file, req).await?,
             Progress::Done(v) => return Ok(v),
+            Progress::Yield => tokio::task::yield_now().await,
             _ => unreachable!(),
         }
     }
@@ -62,7 +90,7 @@ async fn write_file(
     let registry = HandlerRegistry::builtin();
     let mut src = File::open(&src_path).await?;
     let total = src.metadata().await?.len();
-    let structure = drive(registry.parse_detect_task(total), &mut src).await?;
+    let structure = drive(Structure::parse_task(&registry, total, None), &mut src).await?;
     let plan = drive(structure.write_plan_task(&updates), &mut src).await?;
 
     let mut out = File::create(&dest).await?;
@@ -88,23 +116,17 @@ async fn write_file(
 }
 
 fn updates() -> Vec<Updates> {
-    let jumbf = {
-        let mut v = 5000u32.to_be_bytes().to_vec();
-        v.extend(b"jumb");
-        v.extend(vec![3u8; 4992]);
-        v
-    };
+    let jumbf = c2pa_store_of_len(5000);
     vec![
         Updates::new().set_xmp(b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"></x:xmpmeta>".to_vec()),
-        Updates::new().set_jumbf(jumbf),
-        Updates::new().remove_xmp().remove_jumbf(),
+        Updates::new().set_c2pa(jumbf),
+        Updates::new().remove_xmp().remove_c2pa(),
     ]
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn spawned_tasks_write_what_the_blocking_api_writes() {
     let dir = tempfile::tempdir().unwrap();
-    let reg = HandlerRegistry::builtin();
     let mut handles = Vec::new();
     let mut n = 0;
     for name in [
@@ -120,14 +142,14 @@ async fn spawned_tasks_write_what_the_blocking_api_writes() {
             let dest: PathBuf = dir.path().join(format!("{j}-{name}"));
             // What the blocking API writes, for comparison.
             let bytes = std::fs::read(&path).unwrap();
-            let s = reg.parse_detect(&mut Cursor::new(&bytes)).unwrap();
-            let mut want = Cursor::new(Vec::new());
-            let want_layout = s
-                .write(&mut Cursor::new(&bytes), &mut want, &u, &mut NullSink)
+            let mut want = Vec::new();
+            let want_layout = Asset::open(Cursor::new(&bytes), None)
+                .unwrap()
+                .write(&mut want, &u, &mut NullSink)
                 .unwrap_or_else(|e| panic!("{name} updates {j}: {e}"));
             // The same, from a spawned task with async I/O, many at once.
             let handle = tokio::spawn(write_file(path.clone(), dest.clone(), u));
-            handles.push((handle, dest, want.into_inner(), want_layout.total_size()));
+            handles.push((handle, dest, want, want_layout.total_size()));
             n += 1;
         }
     }

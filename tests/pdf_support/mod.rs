@@ -16,11 +16,14 @@
 
 #![allow(dead_code)]
 
+use std::{
+    collections::BTreeMap,
+    io::{Cursor, Read, Seek, SeekFrom, Write},
+};
+
 use asset_io::{
     Error, HandlerRegistry, ItemKind, NullSink, Segment, SegmentKind, Structure, Updates,
 };
-use std::collections::BTreeMap;
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 
 /// A parsed document and the stream it came from.
 pub struct Asset<R> {
@@ -30,7 +33,11 @@ pub struct Asset<R> {
 
 impl<R: Read + Seek> Asset<R> {
     pub fn from_source(mut source: R) -> asset_io::Result<Self> {
-        let structure = HandlerRegistry::builtin().parse("pdf", &mut source)?;
+        let structure = Structure::parse(
+            &HandlerRegistry::new().with_handler(asset_io::containers::pdf::PdfHandler),
+            &mut source,
+            Some("pdf"),
+        )?;
         Ok(Self { source, structure })
     }
 
@@ -47,7 +54,7 @@ impl<R: Read + Seek> Asset<R> {
     }
 
     pub fn jumbf(&mut self) -> asset_io::Result<Option<Vec<u8>>> {
-        self.structure.store(&mut self.source)
+        self.structure.c2pa_store(&mut self.source)
     }
 
     /// Write with `updates`, returning the structure of the output.
@@ -116,15 +123,15 @@ impl UpdateSegment for Structure {
     }
 }
 
-/// Where the payload of the `kind` store is.
+/// Where the payload of the `kind` store is. The active one, if there are earlier
+/// C2PA stores.
 pub fn payload_range(structure: &Structure, kind: ItemKind) -> Location {
-    let range = structure
-        .require_item(kind)
-        .unwrap()
-        .extents()
-        .next()
-        .unwrap()
-        .range();
+    let item = if kind == ItemKind::C2pa {
+        structure.c2pa_item().unwrap().unwrap()
+    } else {
+        structure.require_item(kind).unwrap()
+    };
+    let range = item.extents().next().unwrap().range();
     Location {
         offset: range.offset(),
         size: range.len(),

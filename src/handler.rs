@@ -14,25 +14,31 @@
 //! Pluggable container handlers.
 //!
 //! A [`ContainerHandler`] teaches asset-io one container format. The built-in
-//! JPEG and PNG handlers implement it, and so can a handler registered by a
+//! containers (under [`containers`](crate::containers)) implement it, and so can a handler registered by a
 //! caller (see [`HandlerRegistry`](crate::HandlerRegistry)). A parsed
 //! [`Structure`] keeps the handler that produced it, so everything that depends on
 //! the container (subdividing scans, box names, patching trailers, rewriting) works
 //! on any structure without the caller knowing the format.
 
-use crate::error::{Error, Result};
-use crate::io::{BoxFuture, Io};
-use crate::item::{Item, ItemKind};
-use crate::plan::WritePlan;
-use crate::segment::{Name, Segment};
-use crate::sink::Sink;
-use crate::structure::{SegmentId, Structure};
-use crate::task::block_on;
-use crate::walk::Node;
-use crate::Updates;
-use std::borrow::Cow;
-use std::io::{Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
+use std::{
+    borrow::Cow,
+    io::{Read, Seek, SeekFrom, Write},
+    sync::Arc,
+};
+
+use crate::{
+    error::{Error, Result},
+    io::{BoxFuture, Io},
+    item::{Item, ItemKind},
+    plan::WritePlan,
+    range::ByteRange,
+    segment::{Name, Segment},
+    sink::Sink,
+    structure::{SegmentId, Structure},
+    task::block_on,
+    walk::Node,
+    Updates,
+};
 
 /// A readable, seekable stream. Blanket-implemented, so any `Read + Seek` works.
 pub trait ReadSeek: Read + Seek {}
@@ -115,6 +121,62 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
     /// The formats this handler serves, each a media type with its extensions.
     fn formats(&self) -> &[FormatSpec];
 
+    /// The container-defined box name of `element`, or `None` if it is not a
+    /// named box. Called by [`Structure::box_name`] for inspection and other
+    /// consumers of the container structure, including [`Structure::complete_boxes`].
+    /// The default covers four character codes, numeric ids and hexadecimal
+    /// one-byte marker codes. Override it for names with other text (JPEG marker
+    /// symbols) or names that need parsed context (RIFF form and list types).
+    ///
+    /// `segment` identifies the owning segment in `structure`; `element` may be
+    /// a finer element within it, as reported by [`Structure::elements`].
+    fn box_name(
+        &self,
+        _structure: &Structure,
+        _segment: SegmentId,
+        element: &Segment,
+    ) -> Option<Cow<'static, str>> {
+        match element.name() {
+            Name::None => None,
+            Name::FourCC(cc) => Some(Cow::Owned(String::from_utf8_lossy(&cc).into_owned())),
+            Name::Id(n) => Some(Cow::Owned(n.to_string())),
+            name @ Name::Marker(_) => Some(Cow::Owned(name.to_string())),
+        }
+    }
+
+    /// Whether `element` of `segment` is the rest of the box before it, so
+    /// [`Structure::boxes`] lists both as one box. Called before
+    /// [`box_name`](Self::box_name). The default is `false`. A
+    /// container that splits one box into several segments overrides it: GIF
+    /// stores each data sub-block of an application extension as a segment.
+    fn box_continues(
+        &self,
+        _structure: &Structure,
+        _segment: SegmentId,
+        _element: &Segment,
+    ) -> bool {
+        false
+    }
+
+    /// The ranges a C2PA data hash (`c2pa.hash.data`) excludes when `item` is the
+    /// embedded manifest store. Called by [`Structure::c2pa_data_hash_exclusions`],
+    /// which validates and normalizes the ranges.
+    ///
+    /// The default excludes every segment that carries the item, framing and
+    /// trailers included, which is the C2PA rule for containers that store the
+    /// manifest in dedicated segments (JPEG APP11, PNG `caBX`). A container with
+    /// other rules overrides it; one whose C2PA embedding uses a different binding
+    /// returns [`Error::UnsupportedFeature`].
+    fn c2pa_data_hash_exclusions(
+        &self,
+        structure: &Structure,
+        item: &Item,
+    ) -> Result<Vec<ByteRange>> {
+        item.extents()
+            .map(|extent| Ok(structure.segment(extent.segment())?.range()))
+            .collect()
+    }
+
     /// Whether `header` (the first [`DETECT_LEN`] bytes, or fewer for a short
     /// stream) looks like this container. The default never matches, so the handler
     /// is found only by format string.
@@ -125,11 +187,11 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
     /// Parse the whole structure of an asset, reading it through `io`.
     ///
     /// It is `async` so that the same code can be run by any I/O: see
-    /// [`Task`](crate::Task). Read with [`Io`], whose reads are `.await`ed;
+    /// [`Task`](crate::task::Task). Read with [`Io`], whose reads are `.await`ed;
     /// everything else is ordinary code. [`parse`](Self::parse) and
-    /// [`HandlerRegistry::parse_task`](crate::HandlerRegistry::parse_task) run it.
+    /// [`Structure::parse_task`](crate::Structure::parse_task) run it.
     ///
-    /// The result must tile the stream (see [`StructureBuilder`](crate::StructureBuilder))
+    /// The result must tile the stream (see [`StructureBuilder`](crate::container_api::StructureBuilder))
     /// and must be built with `self` as its handler, which is why this takes the
     /// `Arc`: `StructureBuilder::new(self, ...)`. Return
     /// `Box::pin(async move { ... })`.
@@ -142,6 +204,27 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
         let total = src.seek(SeekFrom::End(0))?;
         src.seek(SeekFrom::Start(0))?;
         block_on(total, src, |io| self.parse_async(io))
+    }
+
+    /// Parse only as much of an asset as its metadata needs: enough to read its
+    /// XMP, EXIF, C2PA store and other items, not to write it.
+    ///
+    /// A container may describe its media data as one opaque segment, without
+    /// reading it; JPEG stops at the primary image's first scan, so metadata after
+    /// it is not seen. A result from a container that does this is
+    /// [metadata only](Structure::is_metadata_only) and is refused for writing,
+    /// planning, patching and hash exclusions. The default parses the whole asset
+    /// with [`parse_async`](Self::parse_async).
+    fn parse_metadata_async(self: Arc<Self>, io: Io) -> BoxFuture<'static, Result<Structure>> {
+        self.parse_async(io)
+    }
+
+    /// [`parse_metadata_async`](Self::parse_metadata_async) with blocking reads
+    /// from a stream. There is no need to implement it.
+    fn parse_metadata(self: Arc<Self>, src: &mut dyn ReadSeek) -> Result<Structure> {
+        let total = src.seek(SeekFrom::End(0))?;
+        src.seek(SeekFrom::Start(0))?;
+        block_on(total, src, |io| self.parse_metadata_async(io))
     }
 
     /// Describe the write of the asset with `updates` applied: the structure of the
@@ -196,6 +279,7 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
         sink: &mut dyn Sink,
     ) -> Result<Structure> {
         let plan = self.write_plan(src_structure, src, updates)?;
+        crate::plan::check_updates_placed(&plan, updates)?;
         plan.execute(src, out, sink)?;
         Ok(plan.into_structure())
     }
@@ -218,17 +302,33 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
             .into_structure())
     }
 
-    /// The asset's XMP packet, or `None` if it has none. Called through
-    /// [`Structure::xmp`](crate::Structure::xmp).
+    /// The asset's XMP packet, or `None` if it has none, reading the source through
+    /// `io`. Called through [`Structure::xmp_async`](crate::Structure::xmp_async),
+    /// and by the default [`read_xmp`](Self::read_xmp).
     ///
     /// The default reads the single XMP item, decoded. Containers that split XMP over
     /// several elements and must reassemble it (JPEG extended XMP) override this.
+    fn read_xmp_async<'f>(
+        &'f self,
+        structure: &'f Structure,
+        io: &'f mut Io,
+    ) -> BoxFuture<'f, Result<Option<Vec<u8>>>> {
+        Box::pin(async move {
+            match structure.item(ItemKind::Xmp)? {
+                Some(e) => structure.read_content_async(io, e).await.map(Some),
+                None => Ok(None),
+            }
+        })
+    }
+
+    /// [`read_xmp_async`](Self::read_xmp_async) with blocking reads from `src`.
+    /// Called through [`Structure::xmp`](crate::Structure::xmp). This runs that
+    /// method; there is no need to implement it. A handler that overrides only this
+    /// one gives a different answer to [`Structure::xmp_async`](crate::Structure::xmp_async).
     fn read_xmp(&self, structure: &Structure, src: &mut dyn ReadSeek) -> Result<Option<Vec<u8>>> {
-        let mut src = src;
-        match structure.item(ItemKind::Xmp)? {
-            Some(e) => structure.read_content(&mut src, e).map(Some),
-            None => Ok(None),
-        }
+        block_on(structure.total_size(), src, |mut io| async move {
+            self.read_xmp_async(structure, &mut io).await
+        })
     }
 
     /// The container's own encoding of one metadata item: the bytes
@@ -245,6 +345,20 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
         Err(Error::UnsupportedFormat)
     }
 
+    /// `item`'s content from its stored bytes: what
+    /// [`Structure::read_content`](crate::Structure::read_content) returns. The
+    /// default undoes the item's [transfer encoding](crate::Item::transfer). A
+    /// container whose stored bytes need more than that overrides it: a PDF
+    /// decrypts an encrypted stream before inflating it.
+    fn decode_content(
+        &self,
+        _structure: &Structure,
+        item: &Item,
+        stored: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        item.transfer().decode(stored)
+    }
+
     /// Whether `item`'s bytes may be overwritten in place with `len` bytes (see
     /// [`Structure::patch`](crate::Structure::patch)). The default allows it, as long as
     /// the bytes fit. A container that cannot take a short payload, or an edit at all
@@ -253,19 +367,6 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
     /// [transfer encoding](crate::Item::transfer).
     fn check_patch(&self, _structure: &Structure, _item: &Item, _len: usize) -> Result<()> {
         Ok(())
-    }
-
-    /// Split a segment flagged [`Segment::subdivides`] into its finer elements, in
-    /// order, tiling the segment. Called through
-    /// [`Structure::elements`](crate::Structure::elements); never needed unless the
-    /// parser flags a segment.
-    fn subdivide(
-        &self,
-        _src: &mut dyn ReadSeek,
-        _segment: &Segment,
-        _emit: &mut dyn FnMut(&Segment) -> Result<()>,
-    ) -> Result<()> {
-        Err(Error::UnsupportedFormat)
     }
 
     /// Visit the container's element hierarchy in file order, parents before
@@ -280,10 +381,10 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
         f: &mut dyn FnMut(&Node<'_>) -> Result<()>,
     ) -> Result<()> {
         let mut path = String::new();
-        for seg in structure.segments() {
+        for (i, seg) in structure.segments().iter().enumerate() {
             path.clear();
             path.push('/');
-            if let Some(n) = self.box_name(seg.name()) {
+            if let Some(n) = self.box_name(structure, SegmentId::from_index(i)?, seg) {
                 path.push_str(&n);
             }
             f(&Node {
@@ -309,17 +410,5 @@ pub trait ContainerHandler: std::fmt::Debug + Send + Sync {
         _segment: SegmentId,
     ) -> Result<()> {
         Ok(())
-    }
-
-    /// The name a box-based hash lists for `name`, or `None` if the element is not
-    /// a box. The default covers four character codes and numeric ids; override it
-    /// for names with other text, such as JPEG marker symbols.
-    fn box_name(&self, name: Name) -> Option<Cow<'static, str>> {
-        match name {
-            Name::None => None,
-            Name::FourCC(cc) => Some(Cow::Owned(String::from_utf8_lossy(&cc).into_owned())),
-            Name::Id(n) => Some(Cow::Owned(n.to_string())),
-            Name::Marker(_) => Some(Cow::Owned(name.to_string())),
-        }
     }
 }

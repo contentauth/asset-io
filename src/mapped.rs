@@ -13,12 +13,9 @@
 
 //! Memory-mapped files, for zero-copy reads.
 
-use crate::error::Result;
-use crate::registry::HandlerRegistry;
-use crate::structure::Structure;
-use std::fs::File;
-use std::io::Cursor;
-use std::ops::Deref;
+use std::{fs::File, io::Cursor, ops::Deref};
+
+use crate::{error::Result, registry::HandlerRegistry, structure::Structure};
 
 /// A read-only memory map of a file.
 ///
@@ -31,7 +28,9 @@ use std::ops::Deref;
 /// let file = std::fs::File::open("image.jpg")?;
 /// // SAFETY: the file is not modified or truncated while mapped.
 /// let map = unsafe { MappedFile::map(&file)? };
-/// let structure = map.parse_detect(&HandlerRegistry::builtin())?;
+/// // Register an application-provided handler before parsing.
+/// let registry = HandlerRegistry::new();
+/// let structure = map.parse(&registry, None)?;
 /// if let Some(xmp) = structure.item(ItemKind::Xmp)? {
 ///     let bytes = structure.slice_item(&map, xmp)?; // borrowed from the map
 ///     println!("{} bytes of XMP", bytes.len());
@@ -64,19 +63,16 @@ impl MappedFile {
         &self.map
     }
 
-    /// Parse the mapped file, identifying the container from its content.
-    pub fn parse_detect(&self, registry: &HandlerRegistry) -> Result<Structure> {
-        registry.parse_detect(&mut Cursor::new(self.as_bytes()))
-    }
-
-    /// Parse the mapped file as `format` (extension or MIME type).
-    pub fn parse(&self, registry: &HandlerRegistry, format: &str) -> Result<Structure> {
-        registry.parse(format, &mut Cursor::new(self.as_bytes()))
+    /// Parse the mapped file using an explicit extension or MIME type, or detect
+    /// its container from the leading bytes with `None`.
+    pub fn parse(&self, registry: &HandlerRegistry, format: Option<&str>) -> Result<Structure> {
+        Structure::parse(registry, &mut Cursor::new(self.as_bytes()), format)
     }
 }
 
 impl Deref for MappedFile {
     type Target = [u8];
+
     fn deref(&self) -> &[u8] {
         &self.map
     }

@@ -1,54 +1,91 @@
-[package]
-name = "asset-io"
-version = "0.2.0"
+[workspace]
+members = [".", "asset-io-c", "asset-io-wasm"]
+# cargo-fuzz builds the fuzz targets in their own workspace with nightly.
+exclude = ["fuzz"]
+
+# Shared by every crate in the workspace, so they release with one version.
+[workspace.package]
+version = "0.9.0"
 edition = "2021"
+rust-version = "1.88"
 authors = ["Gavin Peacock <gpeacock@adobe.com>"]
 license = "MIT OR Apache-2.0"
+repository = "https://github.com/contentauth/asset-io"
+
+[workspace.dependencies]
+asset-io = { path = ".", version = "0.9.0", default-features = false }
+
+[package]
+name = "asset-io"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
 description = "Streaming, container-agnostic access to media file structure and metadata (JUMBF, XMP)"
-repository = "https://github.com/gpeacock/asset-io"
+repository.workspace = true
 keywords = ["asset", "c2pa", "xmp", "jumbf", "metadata"]
 categories = ["multimedia", "parsing"]
-exclude = ["tests/", "fuzz/", "fuzz.sh", "FUZZING_SETUP.md", "Makefile"]
+exclude = ["tests/", "fuzz/", "fuzz.sh", "FUZZING_SETUP.md", "Makefile", "asset-io-c/", "asset-io-wasm/", ".github/", ".vscode/"]
+rust-version.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 thiserror = "1.0"
-
+# Container dependencies, enabled by the container features below.
 md5 = { version = "0.7", optional = true }
 memchr = { version = "2", optional = true }
-quick-xml = { version = "0.38", optional = true, default-features = false }
-memmap2 = { version = "0.9", optional = true }
+quick-xml = { version = "0.41", optional = true, default-features = false }
+crc32fast = { version = "1", optional = true }
+# Optional decoders and I/O.
 flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
 brotli-decompressor = { version = "5", optional = true, default-features = false, features = ["std"] }
+memmap2 = { version = "0.9", optional = true }
+# PDF decryption and encryption (AES-128 and AES-256 security handlers).
+aes = { version = "0.9", optional = true }
+sha2 = { version = "0.11", optional = true, default-features = false }
+tokio = { version = "1", features = ["io-util"], optional = true, default-features = false }
 
 [dev-dependencies]
 sha2 = "0.11"
 tempfile = "3"
 criterion = "0.5"
+zip = { version = "=9.6.1", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util"] }
 
 [features]
-default = ["jpeg", "png"]
-jpeg = ["md5", "memchr"]
+default = []
+# Containers: each enables a module under `containers` and its handler in
+# `HandlerRegistry::builtin`.
+jpeg = ["dep:md5", "dep:memchr"]
 png = []
 bmff = []
 riff = []
-svg = ["quick-xml"]
-pdf = ["flate"]
+svg = ["dep:quick-xml", "dep:tokio", "quick-xml/async-tokio"]
+pdf = ["flate", "dep:md5", "dep:aes", "dep:sha2"]
+tiff = []
+c2pa = []
+gif = []
+id3 = []
+zip = ["dep:crc32fast"]
+all-formats = ["jpeg", "png", "bmff", "riff", "svg", "pdf", "tiff", "c2pa", "gif", "id3", "zip"]
 # Transfer-encoding decoders: zlib, raw deflate and gzip; Brotli.
 flate = ["dep:flate2"]
 brotli = ["dep:brotli-decompressor"]
 exif = []
-xmp = ["quick-xml", "md5"]
-memory-mapped = ["memmap2"]
-all-formats = ["jpeg", "png", "bmff", "riff", "svg", "pdf"]
+xmp = ["dep:quick-xml"]
+memory-mapped = ["dep:memmap2"]
+tokio = ["dep:tokio"]
 
 [[example]]
 name = "inspect"
-required-features = ["all-formats", "xmp", "exif"]
+required-features = ["all-formats", "exif"]
 
 [[example]]
 name = "tokio_client"
-required-features = ["all-formats"]
+required-features = ["all-formats", "tokio"]
 
 [[bench]]
 name = "io"
@@ -60,6 +97,11 @@ name = "pdf"
 harness = false
 required-features = ["pdf"]
 
+[[bench]]
+name = "zip"
+harness = false
+required-features = ["zip"]
+
 [profile.bench]
 inherits = "release"
 
@@ -67,3 +109,4 @@ inherits = "release"
 opt-level = 3
 lto = "thin"
 codegen-units = 4
+strip = true

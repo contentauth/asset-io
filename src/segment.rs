@@ -13,15 +13,18 @@
 
 //! Segments, the units that tile an asset, and shared size limits.
 
-use crate::error::{Error, Result};
-use crate::range::ByteRange;
+use crate::{
+    error::{Error, Result},
+    range::ByteRange,
+};
 
 /// Item labels that mean the same in every container.
 ///
 /// A container that stores a JUMBF store in more than one place labels the
 /// items so a caller can tell them apart (see [`Item::label`](crate::Item::label)).
 /// ISO BMFF does: a file has a `MANIFEST`, or an `ORIGINAL` store plus an `UPDATE`
-/// that extends it. Merkle proof boxes are labelled `MERKLE`.
+/// that extends it. Merkle proof boxes are labelled `MERKLE`. A PDF keeps the stores
+/// of earlier revisions, labelled `SUPERSEDED`, beside the latest store.
 pub mod labels {
     /// The C2PA manifest store.
     pub const MANIFEST: &str = "manifest";
@@ -31,12 +34,10 @@ pub mod labels {
     pub const UPDATE: &str = "update";
     /// A Merkle tree box.
     pub const MERKLE: &str = "merkle";
+    /// A store of an earlier revision of the file (PDF). The store of the latest
+    /// revision, the active one, has no label; the earlier stores are read before it.
+    pub const SUPERSEDED: &str = "superseded";
 }
-
-/// The name a box-based hash gives the bytes beyond the end of a container's own
-/// structure, listed as its last box (C2PA 18.7.2). See
-/// [`Structure::trailing`](crate::Structure::trailing).
-pub const AFTER_BOX: &str = "c2pa.after";
 
 /// Chunk size for streaming large segments (64KB)
 pub const DEFAULT_CHUNK_SIZE: usize = 65536;
@@ -99,14 +100,15 @@ pub enum Role {
 
 /// Compact, allocation-free identity of a container element.
 ///
-/// What the name means is container-defined: a JPEG marker byte, or the four
-/// character code of a PNG chunk, RIFF chunk or BMFF box.
+/// What the name means is container-defined: a one-byte marker or block code,
+/// or the four character code of a PNG chunk, RIFF chunk or BMFF box.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Name {
     /// Unnamed (fill, trailing data, ...).
     None,
-    /// JPEG marker code (the byte after `0xFF`).
+    /// Container-defined one-byte marker or block code, excluding any framing.
+    /// For JPEG, this is the byte after `0xFF`; for GIF, the block introducer.
     Marker(u8),
     /// Four character code.
     FourCC([u8; 4]),
@@ -119,7 +121,7 @@ impl std::fmt::Display for Name {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Name::None => Ok(()),
-            Name::Marker(m) => write!(f, "0xFF{m:02X}"),
+            Name::Marker(m) => write!(f, "0x{m:02X}"),
             Name::Id(n) => write!(f, "#{n}"),
             Name::FourCC(cc) => {
                 for &b in cc {
@@ -186,10 +188,11 @@ impl Segment {
         })
     }
 
-    /// True if the payload holds finer elements that can only be found by reading
-    /// it (for example restart intervals inside a JPEG scan). Callers do not act
-    /// on this directly: [`Structure::elements`](crate::Structure::elements) expands
-    /// such segments transparently.
+    /// True if the payload holds finer elements (for example restart intervals
+    /// inside a JPEG scan), which the parser recorded as it read them; see
+    /// [`StructureBuilder::split`](crate::container_api::StructureBuilder::split). Callers do not
+    /// act on this directly: [`Structure::elements`](crate::Structure::elements)
+    /// expands such segments transparently, without reading.
     pub const fn subdivides(&self) -> bool {
         self.subdivides
     }
@@ -255,7 +258,19 @@ mod tests {
     #[test]
     fn none_name() {
         assert!(Name::None.is_none());
-        assert!(!Name::Marker(0xD8).is_none());
+        assert!(!Name::Marker(0xd8).is_none());
+    }
+
+    #[test]
+    fn marker_display_is_container_neutral() {
+        for (marker, expected) in [
+            (0x00, "0x00"),
+            (0x3b, "0x3B"),
+            (0xd8, "0xD8"),
+            (0xff, "0xFF"),
+        ] {
+            assert_eq!(Name::Marker(marker).to_string(), expected);
+        }
     }
 
     #[test]

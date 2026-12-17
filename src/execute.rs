@@ -12,14 +12,21 @@
 // each license.
 
 //! Running a [`WritePlan`] one piece of I/O at a time; see [`Execution`].
+//!
+//! Obtain an execution with [`WritePlan::start`] and service each [`Action`].
+//! This module is the advanced client write driver; synchronous clients use
+//! [`crate::Asset::write`] or [`crate::Structure::write`] instead.
 
-use crate::error::{Error, Result};
-use crate::plan::{Relocate, Step, WritePlan};
-use crate::range::ByteRange;
-use crate::segment::Role;
-use crate::sink::{Chunk, Sink};
-use crate::structure::{SegmentId, Structure};
 use std::mem;
+
+use crate::{
+    error::{Error, Result},
+    plan::{Relocate, Step, WritePlan},
+    range::ByteRange,
+    segment::Role,
+    sink::{Chunk, Sink},
+    structure::{SegmentId, Structure},
+};
 
 /// What the caller of [`Execution::step`] must do before calling it again.
 #[derive(Debug)]
@@ -85,9 +92,10 @@ struct Run {
 }
 
 /// A table of offsets being copied and rewritten, block by block.
-struct Table<'a> {
+struct Table {
+    /// Index of the [`Step::Relocate`] being carried out.
+    step: usize,
     role: Role,
-    rule: &'a Relocate,
     at: u64,
     entries_left: u64,
     per_block: u64,
@@ -95,15 +103,19 @@ struct Table<'a> {
 
 /// What a transition of the state machine asks for, as plain data, so that no
 /// borrow of the machine outlives the transition.
-enum Out<'a> {
+enum Out {
     Continue,
-    Read { offset: u64, len: usize },
+    Read {
+        offset: u64,
+        len: usize,
+    },
     WriteBuf(usize),
-    WriteData(&'a [u8]),
+    /// The data of the [`Step::Put`] at this index.
+    WriteData(usize),
     Done,
 }
 
-enum State<'a> {
+enum State {
     Start,
     Idle,
     /// A read of `n` bytes of a run was handed out.
@@ -111,23 +123,31 @@ enum State<'a> {
     /// The write of a window of a run was handed out.
     RunWrite(Run),
     /// A read of `n` entries of a table was handed out.
-    TableRead(Table<'a>, usize),
+    TableRead(Table, usize),
     /// The write of a block of a table was handed out.
-    TableWrite(Table<'a>),
+    TableWrite(Table),
     Done,
 }
 
+/// What the last step handed out, so an [`OwnedExecution`] can show it again.
+#[derive(Clone, Copy)]
+enum Last {
+    None,
+    Read(usize),
+    WriteBuf(usize),
+    WriteData(usize),
+}
+
 /// Checks that every byte lands where the structure says, and shows it to the sink.
-struct Tracker<'a> {
-    structure: &'a Structure,
+struct Tracker {
     pos: u64,
     cur: Option<SegmentId>,
 }
 
-impl Tracker<'_> {
+impl Tracker {
     /// Start a segment. Fails if the output position has drifted from the plan.
-    fn begin_segment(&mut self, id: SegmentId) -> Result<()> {
-        let seg = self.structure.segment(id)?;
+    fn begin_segment(&mut self, structure: &Structure, id: SegmentId) -> Result<()> {
+        let seg = structure.segment(id)?;
         if self.pos != seg.range().offset() {
             return Err(Error::invalid_segment(
                 self.pos,
@@ -143,20 +163,26 @@ impl Tracker<'_> {
 
     /// Start `id` unless it is already the current segment, which a run split
     /// inside one segment leaves it.
-    fn enter_segment(&mut self, id: SegmentId) -> Result<()> {
+    fn enter_segment(&mut self, structure: &Structure, id: SegmentId) -> Result<()> {
         if self.cur == Some(id) {
             return Ok(());
         }
-        self.begin_segment(id)
+        self.begin_segment(structure, id)
     }
 
     /// Show `data` to the sink as bytes of the current segment and advance the
     /// output position.
-    fn deliver<S: Sink + ?Sized>(&mut self, sink: &mut S, role: Role, data: &[u8]) -> Result<()> {
+    fn deliver<S: Sink + ?Sized>(
+        &mut self,
+        structure: &Structure,
+        sink: &mut S,
+        role: Role,
+        data: &[u8],
+    ) -> Result<()> {
         let id = self
             .cur
             .ok_or_else(|| Error::InvalidFormat("write outside of a segment".into()))?;
-        let seg = self.structure.segment(id)?;
+        let seg = structure.segment(id)?;
         let region = match role {
             Role::Header => seg.header(),
             Role::Payload => seg.payload(),
@@ -186,14 +212,14 @@ impl Tracker<'_> {
     }
 
     /// Verify the whole structure was written.
-    fn finish(&self) -> Result<()> {
-        if self.pos != self.structure.total_size() {
+    fn finish(&self, structure: &Structure) -> Result<()> {
+        if self.pos != structure.total_size() {
             return Err(Error::invalid_segment(
                 self.pos,
                 format!(
                     "wrote {} bytes, planned structure is {}",
                     self.pos,
-                    self.structure.total_size()
+                    structure.total_size()
                 ),
             ));
         }
@@ -201,100 +227,87 @@ impl Tracker<'_> {
     }
 }
 
-/// A [`WritePlan`] being carried out, one piece of I/O at a time.
-///
-/// An `Execution` does no I/O. It tells its caller what to do next: read these
-/// source bytes into this buffer, write these bytes to the output, or stop. The
-/// caller performs that however it likes (blocking, `async`, from a state machine
-/// of its own) and calls [`Execution::step`] again. The sink, the checking of every
-/// byte against the plan's structure, and the coalescing of reads all happen
-/// inside `step`, so every way of running a plan behaves the same.
-///
-/// ```no_run
-/// # use asset_io::{Action, NullSink, WritePlan};
-/// # use std::io::{Read, Seek, SeekFrom, Write};
-/// # fn run(plan: &WritePlan<'_>, mut src: impl Read + Seek, mut out: impl Write)
-/// #     -> asset_io::Result<()> {
-/// let mut run = plan.start();
-/// loop {
-///     match run.step(&mut NullSink)? {
-///         Action::Read { offset, buf } => {
-///             src.seek(SeekFrom::Start(offset))?;
-///             src.read_exact(buf)?;
-///         }
-///         Action::Write(bytes) => out.write_all(bytes)?,
-///         Action::Done => break,
-///         _ => unreachable!(),
-///     }
-/// }
-/// # Ok(())
-/// # }
-/// ```
-///
-/// [`WritePlan::execute`] is that loop.
-pub struct Execution<'a, 'p> {
-    plan: &'a WritePlan<'p>,
-    tracker: Tracker<'a>,
-    next: usize,
-    buf: Vec<u8>,
-    state: State<'a>,
+/// The data a [`Step::Put`] writes.
+fn put_data<'s>(plan: &'s WritePlan<'_>, step: usize) -> Result<&'s [u8]> {
+    match plan.steps().get(step) {
+        Some(Step::Put { data, .. }) => Ok(data),
+        _ => Err(Error::InvalidFormat("plan step is not a put".into())),
+    }
 }
 
-impl<'a, 'p> Execution<'a, 'p> {
-    pub(crate) fn new(plan: &'a WritePlan<'p>) -> Self {
-        let structure = plan.structure();
+/// The rule of a [`Step::Relocate`].
+fn relocate_rule<'s>(plan: &'s WritePlan<'_>, step: usize) -> Result<&'s Relocate> {
+    match plan.steps().get(step) {
+        Some(Step::Relocate { rule, .. }) => Ok(rule),
+        _ => Err(Error::InvalidFormat("plan step is not a relocation".into())),
+    }
+}
+
+/// The state of an execution, holding no reference to its plan, so the plan can
+/// be borrowed ([`Execution`]) or owned ([`OwnedExecution`]).
+struct Machine {
+    tracker: Tracker,
+    next: usize,
+    buf: Vec<u8>,
+    state: State,
+    last: Last,
+}
+
+impl Machine {
+    fn new(total: u64) -> Self {
         Self {
-            plan,
-            tracker: Tracker {
-                structure,
-                pos: 0,
-                cur: None,
-            },
+            tracker: Tracker { pos: 0, cur: None },
             next: 0,
-            buf: vec![0u8; default_buffer_len(structure.total_size())],
+            buf: vec![0u8; default_buffer_len(total)],
             state: State::Start,
+            last: Last::None,
         }
     }
 
-    /// Use a buffer (the most bytes one [`Action::Read`] asks for) of `len` bytes,
-    /// at least 4 KiB. The default is 256 KiB, or the output size if that is
-    /// smaller. Call it before the first [`step`](Self::step).
-    pub fn with_buffer_len(mut self, len: usize) -> Self {
+    fn set_buffer_len(&mut self, len: usize) {
         self.buf = vec![0u8; len.max(MIN_WRITE_BUFFER)];
-        self
     }
 
-    /// Carry the plan one step further: do the sink's part, check the bytes against
-    /// the plan's structure, and say what the caller must do next. Call it again
-    /// when that is done. Errors are final.
-    ///
-    /// Every byte of the output reaches `sink` once, in order, tagged with its
-    /// segment and role, before the [`Action::Write`] that carries it.
-    pub fn step<S: Sink + ?Sized>(&mut self, sink: &mut S) -> Result<Action<'_>> {
+    fn step<'s, S: Sink + ?Sized>(
+        &'s mut self,
+        plan: &'s WritePlan<'_>,
+        sink: &mut S,
+    ) -> Result<Action<'s>> {
+        self.last = Last::None;
         loop {
-            return Ok(match self.advance(sink)? {
+            return Ok(match self.advance(plan, sink)? {
                 Out::Continue => continue,
-                Out::Read { offset, len } => Action::Read {
-                    offset,
-                    buf: &mut self.buf[..len],
-                },
-                Out::WriteBuf(len) => Action::Write(&self.buf[..len]),
-                Out::WriteData(data) => Action::Write(data),
+                Out::Read { offset, len } => {
+                    self.last = Last::Read(len);
+                    Action::Read {
+                        offset,
+                        buf: &mut self.buf[..len],
+                    }
+                }
+                Out::WriteBuf(len) => {
+                    self.last = Last::WriteBuf(len);
+                    Action::Write(&self.buf[..len])
+                }
+                Out::WriteData(step) => {
+                    self.last = Last::WriteData(step);
+                    Action::Write(put_data(plan, step)?)
+                }
                 Out::Done => Action::Done,
             });
         }
     }
 
     /// Move the state machine on by one transition.
-    fn advance<S: Sink + ?Sized>(&mut self, sink: &mut S) -> Result<Out<'a>> {
+    fn advance<S: Sink + ?Sized>(&mut self, plan: &WritePlan<'_>, sink: &mut S) -> Result<Out> {
+        let structure = plan.structure();
         match mem::replace(&mut self.state, State::Idle) {
             State::Start => {
-                sink.begin(self.plan.structure())?;
+                sink.begin(structure)?;
                 Ok(Out::Continue)
             }
-            State::Idle => self.begin_next(sink),
+            State::Idle => self.begin_next(plan, sink),
             State::RunRead(mut run, n) => {
-                self.deliver_run(sink, &mut run, n)?;
+                self.deliver_run(structure, sink, &mut run, n)?;
                 self.state = State::RunWrite(run);
                 Ok(Out::WriteBuf(n))
             }
@@ -304,16 +317,18 @@ impl<'a, 'p> Execution<'a, 'p> {
                 self.read_run(run)
             }),
             State::TableRead(table, n) => {
-                let bytes = n * table.rule.stride() as usize;
-                table.rule.apply(&mut self.buf[..bytes])?;
-                self.tracker.deliver(sink, table.role, &self.buf[..bytes])?;
+                let rule = relocate_rule(plan, table.step)?;
+                let bytes = n * rule.stride() as usize;
+                rule.apply(&mut self.buf[..bytes])?;
+                self.tracker
+                    .deliver(structure, sink, table.role, &self.buf[..bytes])?;
                 self.state = State::TableWrite(table);
                 Ok(Out::WriteBuf(bytes))
             }
             State::TableWrite(table) => Ok(if table.entries_left == 0 {
                 Out::Continue
             } else {
-                self.read_table(table)
+                self.read_table(plan, table)?
             }),
             State::Done => {
                 self.state = State::Done;
@@ -323,19 +338,20 @@ impl<'a, 'p> Execution<'a, 'p> {
     }
 
     /// Look at the next step of the plan.
-    fn begin_next<S: Sink + ?Sized>(&mut self, sink: &mut S) -> Result<Out<'a>> {
-        let plan = self.plan;
-        let Some(step) = plan.steps().get(self.next) else {
-            self.tracker.finish()?;
+    fn begin_next<S: Sink + ?Sized>(&mut self, plan: &WritePlan<'_>, sink: &mut S) -> Result<Out> {
+        let structure = plan.structure();
+        let index = self.next;
+        let Some(step) = plan.steps().get(index) else {
+            self.tracker.finish(structure)?;
             self.state = State::Done;
             return Ok(Out::Continue);
         };
         match step {
             Step::Copy { .. } => {
-                let run = self.collect_run();
+                let run = self.collect_run(plan);
                 match run.pieces.first() {
                     Some(first) => {
-                        self.tracker.enter_segment(first.dest)?;
+                        self.tracker.enter_segment(structure, first.dest)?;
                         Ok(self.read_run(run))
                     }
                     None => Ok(Out::Continue),
@@ -346,9 +362,9 @@ impl<'a, 'p> Execution<'a, 'p> {
                 if data.is_empty() {
                     return Ok(Out::Continue);
                 }
-                self.tracker.enter_segment(*dest)?;
-                self.tracker.deliver(sink, *role, data)?;
-                Ok(Out::WriteData(data))
+                self.tracker.enter_segment(structure, *dest)?;
+                self.tracker.deliver(structure, sink, *role, data)?;
+                Ok(Out::WriteData(index))
             }
             Step::Relocate {
                 dest,
@@ -367,26 +383,26 @@ impl<'a, 'p> Execution<'a, 'p> {
                 if src.is_empty() {
                     return Ok(Out::Continue);
                 }
-                self.tracker.enter_segment(*dest)?;
+                self.tracker.enter_segment(structure, *dest)?;
                 let table = Table {
+                    step: index,
                     role: *role,
-                    rule,
                     at: src.offset(),
                     entries_left: src.len() / stride,
                     per_block: (self.buf.len() as u64 / stride).max(1),
                 };
-                Ok(self.read_table(table))
+                self.read_table(plan, table)
             }
         }
     }
 
     /// Gather the copy steps from `next` on that form one run: contiguous in the
     /// source, and cut between segments once the run spans enough buffers.
-    fn collect_run(&mut self) -> Run {
+    fn collect_run(&mut self, plan: &WritePlan<'_>) -> Run {
         let run_limit = (self.buf.len() as u64).saturating_mul(RUN_WINDOWS);
         let mut pieces: Vec<Piece> = Vec::new();
         let mut run_len = 0u64;
-        while let Some(Step::Copy { dest, role, src }) = self.plan.steps().get(self.next) {
+        while let Some(Step::Copy { dest, role, src }) = plan.steps().get(self.next) {
             if !src.is_empty() {
                 if let Some(last) = pieces.last() {
                     let gap = last.range.end() != src.offset();
@@ -413,7 +429,7 @@ impl<'a, 'p> Execution<'a, 'p> {
     }
 
     /// Ask for the next window of `run`.
-    fn read_run(&mut self, mut run: Run) -> Out<'a> {
+    fn read_run(&mut self, mut run: Run) -> Out {
         let len = run.left.min(self.buf.len() as u64) as usize;
         let offset = run.at;
         run.at += len as u64;
@@ -423,20 +439,22 @@ impl<'a, 'p> Execution<'a, 'p> {
     }
 
     /// Ask for the next block of `table`.
-    fn read_table(&mut self, mut table: Table<'a>) -> Out<'a> {
+    fn read_table(&mut self, plan: &WritePlan<'_>, mut table: Table) -> Result<Out> {
+        let stride = relocate_rule(plan, table.step)?.stride() as usize;
         let n = table.entries_left.min(table.per_block) as usize;
         let offset = table.at;
-        let len = n * table.rule.stride() as usize;
+        let len = n * stride;
         table.at += len as u64;
         table.entries_left -= n as u64;
         self.state = State::TableRead(table, n);
-        Out::Read { offset, len }
+        Ok(Out::Read { offset, len })
     }
 
     /// Show the `n` bytes of the buffer to the sink, as slices of the pieces they
     /// belong to.
     fn deliver_run<S: Sink + ?Sized>(
         &mut self,
+        structure: &Structure,
         sink: &mut S,
         run: &mut Run,
         n: usize,
@@ -448,10 +466,11 @@ impl<'a, 'p> Execution<'a, 'p> {
                 .get(run.piece)
                 .ok_or_else(|| Error::InvalidFormat("copy run exhausted".into()))?;
             if run.done == 0 && self.tracker.cur != Some(p.dest) {
-                self.tracker.begin_segment(p.dest)?;
+                self.tracker.begin_segment(structure, p.dest)?;
             }
             let take = (p.range.len() - run.done).min((n - w) as u64) as usize;
-            self.tracker.deliver(sink, p.role, &self.buf[w..w + take])?;
+            self.tracker
+                .deliver(structure, sink, p.role, &self.buf[w..w + take])?;
             w += take;
             run.done += take as u64;
             if run.done == p.range.len() {
@@ -460,5 +479,141 @@ impl<'a, 'p> Execution<'a, 'p> {
             }
         }
         Ok(())
+    }
+
+    /// The buffer of the last [`Action::Read`], if that was the last action.
+    fn read_buffer(&mut self) -> Option<&mut [u8]> {
+        match self.last {
+            Last::Read(len) => Some(&mut self.buf[..len]),
+            _ => None,
+        }
+    }
+
+    /// The bytes of the last [`Action::Write`], if that was the last action.
+    fn write_data<'s>(&'s self, plan: &'s WritePlan<'_>) -> Option<&'s [u8]> {
+        match self.last {
+            Last::WriteBuf(len) => Some(&self.buf[..len]),
+            Last::WriteData(step) => put_data(plan, step).ok(),
+            _ => None,
+        }
+    }
+}
+
+/// A [`WritePlan`] being carried out, one piece of I/O at a time.
+///
+/// An `Execution` does no I/O. It tells its caller what to do next: read these
+/// source bytes into this buffer, write these bytes to the output, or stop. The
+/// caller performs that however it likes (blocking, `async`, from a state machine
+/// of its own) and calls [`Execution::step`] again. The sink, the checking of every
+/// byte against the plan's structure, and the coalescing of reads all happen
+/// inside `step`, so every way of running a plan behaves the same.
+///
+/// ```no_run
+/// # use asset_io::{NullSink, execute::{Action}, plan::{WritePlan}};
+/// # use std::io::{Read, Seek, SeekFrom, Write};
+/// # fn run(plan: &WritePlan<'_>, mut src: impl Read + Seek, mut out: impl Write)
+/// #     -> asset_io::Result<()> {
+/// let mut run = plan.start();
+/// loop {
+///     match run.step(&mut NullSink)? {
+///         Action::Read { offset, buf } => {
+///             src.seek(SeekFrom::Start(offset))?;
+///             src.read_exact(buf)?;
+///         }
+///         Action::Write(bytes) => out.write_all(bytes)?,
+///         Action::Done => break,
+///         _ => unreachable!(),
+///     }
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// [`WritePlan::execute`] is that loop.
+pub struct Execution<'a, 'p> {
+    plan: &'a WritePlan<'p>,
+    machine: Machine,
+}
+
+impl<'a, 'p> Execution<'a, 'p> {
+    pub(crate) fn new(plan: &'a WritePlan<'p>) -> Self {
+        Self {
+            plan,
+            machine: Machine::new(plan.structure().total_size()),
+        }
+    }
+
+    /// Use a buffer (the most bytes one [`Action::Read`] asks for) of `len` bytes,
+    /// at least 4 KiB. The default is 256 KiB, or the output size if that is
+    /// smaller. Call it before the first [`step`](Self::step).
+    pub fn with_buffer_len(mut self, len: usize) -> Self {
+        self.machine.set_buffer_len(len);
+        self
+    }
+
+    /// Carry the plan one step further: do the sink's part, check the bytes against
+    /// the plan's structure, and say what the caller must do next. Call it again
+    /// when that is done. Errors are final.
+    ///
+    /// Every byte of the output reaches `sink` once, in order, tagged with its
+    /// segment and role, before the [`Action::Write`] that carries it.
+    pub fn step<S: Sink + ?Sized>(&mut self, sink: &mut S) -> Result<Action<'_>> {
+        self.machine.step(self.plan, sink)
+    }
+}
+
+/// An [`Execution`] that owns its plan, so it can be stored and resumed later,
+/// with no borrow outstanding between steps: for an execution held by another
+/// language, or one whose actions are serviced across calls.
+///
+/// Make one with [`WritePlan::into_execution`]. A plan that does not borrow
+/// ([`WritePlan<'static>`](WritePlan), see [`WritePlan::into_owned`]) gives an
+/// execution that is `'static` and [`Send`].
+///
+/// After [`step`](Self::step) returns, the action's bytes stay available
+/// through [`read_buffer`](Self::read_buffer) or
+/// [`write_data`](Self::write_data) until the next step.
+pub struct OwnedExecution<'p> {
+    plan: WritePlan<'p>,
+    machine: Machine,
+}
+
+impl<'p> OwnedExecution<'p> {
+    pub(crate) fn new(plan: WritePlan<'p>) -> Self {
+        let machine = Machine::new(plan.structure().total_size());
+        Self { plan, machine }
+    }
+
+    /// See [`Execution::with_buffer_len`].
+    pub fn with_buffer_len(mut self, len: usize) -> Self {
+        self.machine.set_buffer_len(len);
+        self
+    }
+
+    /// See [`Execution::step`].
+    pub fn step<S: Sink + ?Sized>(&mut self, sink: &mut S) -> Result<Action<'_>> {
+        self.machine.step(&self.plan, sink)
+    }
+
+    /// The buffer of the last [`Action::Read`], to fill before the next step;
+    /// `None` if the last step did not ask for a read.
+    pub fn read_buffer(&mut self) -> Option<&mut [u8]> {
+        self.machine.read_buffer()
+    }
+
+    /// The bytes of the last [`Action::Write`]; `None` if the last step did not
+    /// ask for a write.
+    pub fn write_data(&self) -> Option<&[u8]> {
+        self.machine.write_data(&self.plan)
+    }
+
+    /// The structure of the output.
+    pub fn structure(&self) -> &Structure {
+        self.plan.structure()
+    }
+
+    /// The plan, discarding the execution's progress.
+    pub fn into_plan(self) -> WritePlan<'p> {
+        self.plan
     }
 }

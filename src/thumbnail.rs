@@ -19,7 +19,7 @@
 //! 1. An item with a [`Thumbnail`](RelationKind::Thumbnail) relation: a
 //!    pre-rendered preview the container stores as its own item. Today that is a
 //!    HEIF item that is the source of a `thmb` reference, which the BMFF handler
-//!    finds (see `containers::bmff`).
+//!    finds (the `bmff` feature).
 //! 2. Otherwise, with the `exif` feature, the JPEG thumbnail in the EXIF data
 //!    (IFD1) of the first [`ItemKind::Exif`](crate::ItemKind::Exif) item. JPEG,
 //!    PNG, WebP and HEIF/AVIF all report EXIF, and the TIFF parsing lives in the
@@ -28,11 +28,12 @@
 //! So handlers only say where things are; finding the thumbnail inside them is
 //! done here, once.
 
-use crate::error::Result;
-use crate::item::RelationKind;
-use crate::structure::Structure;
-use std::borrow::Cow;
-use std::io::{Read, Seek};
+use std::{
+    borrow::Cow,
+    io::{Read, Seek},
+};
+
+use crate::{error::Result, item::RelationKind, structure::Structure};
 
 /// An embedded thumbnail with its data
 ///

@@ -11,13 +11,20 @@
 // specific language governing permissions and limitations under
 // each license.
 
-//! Windowed, asynchronous stream reads for container handlers.
+//! Windowed, asynchronous stream reads for handlers and advanced clients.
+//!
+//! Compose reads inside a [`crate::task::Task`], or use the async methods on
+//! [`crate::Structure`]. Handler authors can import [`Io`] and [`BoxFuture`]
+//! through [`crate::container_api`].
+
+use std::{
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll},
+};
 
 use crate::error::{Error, Result};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::task::{Context, Poll};
 
 /// How much of the stream is requested at a time unless the code asks for more. The
 /// markers of a typical JPEG, and the headers of a typical PNG, fit in a few KiB.
@@ -26,12 +33,13 @@ use std::task::{Context, Poll};
 pub const DEFAULT_WINDOW: usize = 4 * 1024;
 
 /// A boxed future that can move between threads, as the `async` parts of a
-/// [`ContainerHandler`](crate::ContainerHandler) return.
+/// [`ContainerHandler`](crate::container_api::ContainerHandler) return.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// What a suspended reader is waiting for, and the buffer it will be given.
 #[derive(Default)]
 pub(super) struct Slot {
+    pub(super) yielded: bool,
     /// `(offset, minimum length, window length)` of the outstanding request.
     pub(super) request: Option<(u64, usize, usize)>,
     /// The window's buffer while the reader is suspended, so the caller can fill it
@@ -65,6 +73,27 @@ pub struct Io {
 }
 
 impl Io {
+    /// Cooperatively return control without requesting bytes.
+    ///
+    /// Use between bounded batches of CPU-only work. Caller-driven tasks report
+    /// [`Progress::Yield`](crate::task::Progress::Yield); async drivers schedule
+    /// another poll, and blocking drivers simply continue.
+    pub async fn yield_now(&self) {
+        let mut yielded = false;
+        std::future::poll_fn(|cx| {
+            if yielded {
+                self.link.lock().yielded = false;
+                Poll::Ready(())
+            } else {
+                yielded = true;
+                self.link.lock().yielded = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        })
+        .await
+    }
+
     pub(super) fn new(total: u64, link: Arc<Link>) -> Self {
         Self {
             link,
@@ -82,6 +111,42 @@ impl Io {
     /// Whether the stream is empty.
     pub fn is_empty(&self) -> bool {
         self.total == 0
+    }
+
+    /// Another `Io` over the same stream and driver, with an empty window, for
+    /// code that takes an `Io` by value (a handler's
+    /// [`parse_async`](crate::container_api::ContainerHandler::parse_async)) inside a longer task.
+    /// The callee owns the fork, leaving this `Io` available after it finishes.
+    /// This does not create a new task, thread, or independent I/O driver.
+    ///
+    /// The fork shares the stream length and read-request channel, but not this
+    /// `Io`'s cached bytes. It starts with an empty window and may request bytes
+    /// already cached here. Its window is not transferred back when it finishes;
+    /// dropping it discards that window. Creating a fork only clones the channel's
+    /// `Arc`, without allocating another channel or copying bytes.
+    ///
+    /// # Sequential use only
+    ///
+    /// Finish the operation using the fork before reading through this `Io` or
+    /// another fork, for example by immediately awaiting the callee. The shared
+    /// channel holds only one outstanding request and response buffer: concurrent
+    /// reads can overwrite requests or consume another reader's response. Its
+    /// mutex protects memory access, not concurrent-reader correctness. The owned
+    /// fork does not borrow this `Io`, so Rust does not enforce this sequencing.
+    ///
+    /// A fork is neither a substream nor a snapshot: offsets still address the
+    /// same complete stream, whose bytes must remain unchanged while cached.
+    pub fn fork(&self) -> Io {
+        Io::new(self.total, self.link.clone())
+    }
+
+    #[cfg(feature = "svg")]
+    pub(crate) fn into_tokio_reader(self) -> TokioReader {
+        TokioReader {
+            io: self,
+            pos: 0,
+            asked: false,
+        }
     }
 
     fn covers(&self, offset: u64, len: usize) -> bool {
@@ -151,6 +216,63 @@ impl Io {
         v.truncate(len);
         self.start = 0;
         Ok(v)
+    }
+}
+
+#[cfg(feature = "svg")]
+/// Adapts task-driven reads to Tokio's I/O traits without requiring a runtime.
+pub(crate) struct TokioReader {
+    io: Io,
+    pos: u64,
+    asked: bool,
+}
+
+#[cfg(feature = "svg")]
+impl tokio::io::AsyncRead for TokioReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+
+        if this.asked {
+            let mut slot = this.io.link.lock();
+            this.io.win = std::mem::take(&mut slot.buf);
+            slot.request = None;
+            this.io.start = this.pos;
+            this.asked = false;
+            if !this.io.covers(this.pos, 1) {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                )));
+            }
+        }
+
+        if this.io.covers(this.pos, 1) {
+            let from = (this.pos - this.io.start) as usize;
+            let count = (this.io.win.len() - from).min(buf.remaining());
+            buf.put_slice(&this.io.win[from..from + count]);
+            this.pos += count as u64;
+            return Poll::Ready(Ok(()));
+        }
+
+        if this.pos == this.io.total {
+            return Poll::Ready(Ok(()));
+        }
+
+        let window = (DEFAULT_WINDOW as u64).min(this.io.total - this.pos) as usize;
+        let mut bytes = std::mem::take(&mut this.io.win);
+        bytes.clear();
+        let mut slot = this.io.link.lock();
+        slot.request = Some((this.pos, 1, window));
+        slot.buf = bytes;
+        this.asked = true;
+        Poll::Pending
     }
 }
 

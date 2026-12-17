@@ -14,18 +14,22 @@
 //! The conformance checks, run on every real file in `tests/fixtures` with the
 //! handler that serves it.
 
-use asset_io::testing::Conformance;
-use asset_io::HandlerRegistry;
-use std::fs;
-use std::path::PathBuf;
+#![cfg(any(
+    feature = "jpeg",
+    feature = "png",
+    feature = "bmff",
+    feature = "riff",
+    feature = "svg",
+    feature = "pdf",
+    feature = "zip"
+))]
 
-/// A JUMBF superbox of `n` bytes.
-fn jumbf(n: usize) -> Vec<u8> {
-    let mut v = vec![0x5Au8; n];
-    v[0..4].copy_from_slice(&(n as u32).to_be_bytes());
-    v[4..8].copy_from_slice(b"jumb");
-    v
-}
+use std::{fs, path::PathBuf};
+
+use asset_io::{
+    testing::{c2pa_store_of_len, Conformance},
+    HandlerRegistry,
+};
 
 #[test]
 fn every_fixture_conforms_to_its_handler() {
@@ -50,10 +54,18 @@ fn every_fixture_conforms_to_its_handler() {
         if bytes.len() > 16 * 1024 * 1024 {
             continue;
         }
-        Conformance::new(handler.clone())
-            .jumbf(Some(jumbf(2048)))
-            .mutations(small)
-            .check(&path.display().to_string(), &bytes);
+        let checks = Conformance::new(handler.clone())
+            .c2pa(Some(c2pa_store_of_len(2048)))
+            .mutations(small);
+        #[cfg(feature = "zip")]
+        let checks = if handler.id() == asset_io::containers::zip::ID {
+            checks
+                .xmp(None)
+                .patch_exclusions(asset_io::containers::zip::manifest_mutable_ranges)
+        } else {
+            checks
+        };
+        checks.check(&path.display().to_string(), &bytes);
         checked += 1;
     }
     assert!(checked > 0, "no fixtures were checked");

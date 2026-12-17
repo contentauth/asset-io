@@ -17,17 +17,26 @@
 //! What a revision needs to know is read while parsing (the catalog, the attachment
 //! name tree, the trailer, and how much of the parse budgets is left) and kept in the
 //! structure's attachment as a [`Context`]. Planning is then a pure function of that
-//! and the update, which is what lets it be a [`WritePlan`](crate::WritePlan).
+//! and the update, which is what lets it be a [`WritePlan`](crate::container_api::WritePlan).
 
-use super::lexer::{
-    delimiter, invalid, required, Dictionary, Reference, Value, MAX_DEPTH, MAX_NODES,
-    MAX_SYNTAX_BYTES,
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Write,
+    sync::Arc,
 };
-use super::{Parser, Xrefs, MAX_CLASSIC_ENTRIES, MAX_ENTRIES, MAX_OBJECTS, MAX_REVISIONS};
-use crate::{BoxFuture, Error, ItemKind, MetadataUpdate, Result, Updates, MAX_SEGMENT_SIZE};
-use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
-use std::sync::Arc;
+
+use super::{
+    crypt::{Cipher, Content, Security},
+    lexer::{
+        delimiter, invalid, required, Dictionary, Reference, Value, MAX_DEPTH, MAX_NODES,
+        MAX_SYNTAX_BYTES,
+    },
+    Parser, Xrefs, MAX_CLASSIC_ENTRIES, MAX_ENTRIES, MAX_OBJECTS, MAX_REVISIONS,
+};
+use crate::{
+    container_api::{BoxFuture, MetadataUpdate, MAX_SEGMENT_SIZE},
+    Error, ItemKind, Result, Updates,
+};
 
 /// Whether the document can be edited, and if so what an edit needs.
 #[derive(Clone, Debug)]
@@ -53,6 +62,8 @@ pub(super) struct Context {
     trailer: Dictionary,
     revisions: usize,
     budget: Budget,
+    /// The document's encryption, which an appended revision keeps.
+    security: Option<Security>,
 }
 
 /// What is left of the parse budgets, so that a revision can be reserved for.
@@ -256,6 +267,7 @@ async fn prepare(
         b"DecodeParms",
         b"Prev",
         b"Size",
+        b"XRefStm",
     ] {
         trailer.remove(key);
     }
@@ -264,15 +276,16 @@ async fn prepare(
         .iter()
         .map(|xref| match xref {
             Xrefs::Classic(entries) => entries.len(),
-            Xrefs::Stream { ranges, .. } => ranges.iter().map(|&(_, count)| count as usize).sum(),
+            Xrefs::Hybrid { table, stream } => table.len() + stream_entries(stream),
+            Xrefs::Stream { .. } => stream_entries(xref),
         })
         .sum();
     let used_classic: usize = parser
         .xrefs
         .iter()
         .map(|xref| match xref {
-            Xrefs::Classic(entries) => entries.len(),
-            _ => 0,
+            Xrefs::Classic(entries) | Xrefs::Hybrid { table: entries, .. } => entries.len(),
+            Xrefs::Stream { .. } => 0,
         })
         .sum();
     Ok(Context {
@@ -294,7 +307,16 @@ async fn prepare(
             entries: MAX_ENTRIES - used_entries,
             classic: MAX_CLASSIC_ENTRIES - used_classic,
         },
+        security: parser.security.clone(),
     })
+}
+
+/// How many entries a cross-reference stream lists.
+fn stream_entries(xref: &Xrefs) -> usize {
+    match xref {
+        Xrefs::Stream { ranges, .. } => ranges.iter().map(|&(_, count)| count as usize).sum(),
+        _ => 0,
+    }
 }
 
 fn serialize(value: &Value, output: &mut Vec<u8>) -> Result<()> {
@@ -345,12 +367,25 @@ fn serialize(value: &Value, output: &mut Vec<u8>) -> Result<()> {
     Ok(())
 }
 
+/// What a revision does with the C2PA store.
+pub(super) enum C2pa<'a> {
+    /// The store the catalog lists stays.
+    Keep,
+    /// The catalog stops listing a store.
+    Remove,
+    /// The payload of the revision's new store: all of it, or what it adds to the
+    /// stores of earlier revisions.
+    Set(std::borrow::Cow<'a, [u8]>),
+}
+
 /// One piece of the appended revision, in order.
 pub(super) enum Piece {
     /// Bytes of syntax.
     Syntax(Vec<u8>),
-    /// The payload of a new metadata stream: the update's data of this kind.
-    Stream(ItemKind),
+    /// The payload of a new metadata stream: the update's data of this kind, or
+    /// in an encrypted document, where it lands in the output, that data
+    /// encrypted, and how.
+    Stream(ItemKind, Option<(u64, Vec<u8>, Cipher)>),
 }
 
 /// The appended revision, and what to know afterwards.
@@ -380,6 +415,7 @@ struct Appender {
     next_id: u32,
     syntax_bytes: u64,
     syntax_nodes: usize,
+    security: Option<Security>,
 }
 
 impl Appender {
@@ -402,16 +438,49 @@ impl Appender {
         self.syntax_nodes += nodes(value);
         self.objects.insert(id, self.position);
         let mut bytes = format!("{} {} obj\n", id.0, id.1).into_bytes();
-        serialize(value, &mut bytes)?;
+        match &self.security {
+            // Strings are encrypted with the key of the object that holds them.
+            Some(security) => {
+                let mut value = value.clone();
+                security.strings(id).encrypt_strings(&mut value)?;
+                serialize(&value, &mut bytes)?;
+            }
+            None => serialize(value, &mut bytes)?,
+        }
         bytes.extend_from_slice(b"\nendobj\n");
         self.syntax(bytes)
     }
 
-    fn stream(&mut self, kind: ItemKind, length: usize) -> Result<Reference> {
+    /// A new metadata stream holding `data`. In an encrypted document XMP is
+    /// encrypted like the rest (unless the document leaves metadata unencrypted),
+    /// and a C2PA store is not: C2PA 2.5 (A.4.1) requires an Identity crypt filter,
+    /// which needs a document with crypt filters.
+    fn stream(&mut self, kind: ItemKind, data: &[u8]) -> Result<Reference> {
+        let id = self.allocate()?;
+        let mut filter = "";
+        let mut encrypted = None;
+        if let Some(security) = &self.security {
+            if kind == ItemKind::Xmp {
+                // An empty stream holds nothing, and stays empty: AES would pad it
+                // to a block, and the plan writes no payload for it.
+                encrypted = security
+                    .stream(Content::Metadata, id)
+                    .filter(|_| !data.is_empty())
+                    .map(|cipher| (cipher.encrypt(data), cipher));
+            } else if security.crypt_filters() {
+                filter = " /Filter /Crypt /DecodeParms << /Type /CryptFilterDecodeParms /Name /Identity >>";
+            } else {
+                return Err(unsupported(
+                    "C2PA in PDFs encrypted without crypt filters (encryption versions 1 to 3)",
+                ));
+            }
+        }
+        let length = encrypted
+            .as_ref()
+            .map_or(data.len(), |(bytes, _): &(Vec<u8>, Cipher)| bytes.len());
         if length as u64 > MAX_SEGMENT_SIZE {
             return Err(invalid("metadata exceeds 256 MiB limit"));
         }
-        let id = self.allocate()?;
         self.syntax_nodes += 7;
         self.objects.insert(id, self.position);
         let entries = if kind == ItemKind::Xmp {
@@ -420,17 +489,31 @@ impl Appender {
             "/Type /EmbeddedFile /Subtype /application#2Fc2pa"
         };
         self.syntax(
-            format!("{} 0 obj\n<< {entries} /Length {length} >>\nstream\n", id.0).into_bytes(),
+            format!(
+                "{} 0 obj\n<< {entries}{filter} /Length {length} >>\nstream\n",
+                id.0
+            )
+            .into_bytes(),
         )?;
+        let payload = self.position;
         self.position = add_u64(self.position, length as u64)?;
-        self.pieces.push(Piece::Stream(kind));
+        self.pieces.push(Piece::Stream(
+            kind,
+            encrypted.map(|(bytes, cipher)| (payload, bytes, cipher)),
+        ));
         self.syntax(b"\nendstream\nendobj\n".to_vec())?;
         Ok(id)
     }
 }
 
-/// Plan the revision that applies `updates` to a document `source_size` bytes long.
-pub(super) fn revision(context: &Context, source_size: u64, updates: &Updates) -> Result<Revision> {
+/// Plan the revision that applies `updates` and `c2pa` to a document `source_size`
+/// bytes long.
+pub(super) fn revision(
+    context: &Context,
+    source_size: u64,
+    updates: &Updates,
+    c2pa: &C2pa<'_>,
+) -> Result<Revision> {
     let mut result = Appender {
         pieces: Vec::new(),
         position: source_size,
@@ -438,6 +521,7 @@ pub(super) fn revision(context: &Context, source_size: u64, updates: &Updates) -
         next_id: context.next_id,
         syntax_bytes: 0,
         syntax_nodes: 0,
+        security: context.security.clone(),
     };
     let mut context = context.clone();
     if context.revisions >= MAX_REVISIONS {
@@ -456,13 +540,13 @@ pub(super) fn revision(context: &Context, source_size: u64, updates: &Updates) -
             context.catalog.remove(b"Metadata".as_slice());
         }
         MetadataUpdate::Set(data) => {
-            let id = result.stream(ItemKind::Xmp, data.len())?;
+            let id = result.stream(ItemKind::Xmp, data)?;
             context
                 .catalog
                 .insert(b"Metadata".to_vec(), Value::Reference(id));
         }
     }
-    if !matches!(updates.jumbf(), MetadataUpdate::Keep) {
+    if !matches!(c2pa, C2pa::Keep) {
         context
             .associated
             .retain(|value| !matches!(value, Value::Reference(id) if context.active.contains(id)));
@@ -470,8 +554,8 @@ pub(super) fn revision(context: &Context, source_size: u64, updates: &Updates) -
             |_, value| !matches!(value, Value::Reference(id) if context.active.contains(id)),
         );
         context.active.clear();
-        if let MetadataUpdate::Set(data) = updates.jumbf() {
-            let stream = result.stream(ItemKind::Jumbf, data.len())?;
+        if let C2pa::Set(data) = c2pa {
+            let stream = result.stream(ItemKind::C2pa, data)?;
             let spec = result.allocate()?;
             let file_name = b"Content Credentials".to_vec();
             if context.pairs.contains_key(&file_name) {
@@ -504,7 +588,7 @@ pub(super) fn revision(context: &Context, source_size: u64, updates: &Updates) -
             context.active.insert(spec);
             context.pairs.insert(file_name, Value::Reference(spec));
             if !context.catalog.get(b"Version".as_slice()).is_some_and(
-                |value| matches!(value, Value::Name(version) if version.as_slice() >= b"1.7"),
+                |value| matches!(value, Value::Name(version) if version.as_slice() >= b"1.7".as_slice()),
             ) {
                 context
                     .catalog

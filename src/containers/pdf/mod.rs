@@ -23,34 +23,45 @@
 //! hash can skip exactly a store.
 //!
 //! The XMP metadata stream is an [`ItemKind::Xmp`] item and
-//! the C2PA store an [`ItemKind::Jumbf`] item, each in its own
+//! the C2PA store an [`ItemKind::C2pa`] item, each in its own
 //! [`Metadata`](crate::SegmentKind::Metadata) segment. A Flate-compressed store is an
 //! item whose bytes are the encoded ones, with a
 //! [`Zlib`](crate::TransferEncoding::Zlib) transfer encoding;
 //! [`Structure::xmp`](crate::Structure::xmp),
-//! [`Structure::store`](crate::Structure::store) and
+//! [`Structure::c2pa_store`](crate::Structure::c2pa_store) and
 //! [`Structure::read_content`](crate::Structure::read_content) decode them. See
-//! `PDF.md` for the rules and the limits.
+//! below for the rules and the limits.
+#![doc = include_str!("README.md")]
 
+mod crypt;
 mod flate;
 mod lexer;
 mod write;
 
-use crate::plan::WritePlan;
-use crate::transfer::inflate;
-use crate::{
-    BoxFuture, ByteRange, ContainerHandler, Error, FormatSpec, Io, Item, ItemInfo, ItemKind,
-    MetadataUpdate, Name, PlanBuilder, Result, Role, SegmentId, SegmentKind, Structure,
-    StructureBuilder, TransferEncoding, Updates, MAX_SEGMENT_SIZE,
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
 };
+
+use crypt::{Cipher, Content, Security};
 use flate::Decode;
 use lexer::{
     invalid, required, unsigned, whitespace, Dictionary, Lex, Lexer, Reference, Stop, Value,
     MAX_DEPTH, MAX_SYNTAX_BYTES,
 };
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+
+use crate::{
+    container_api,
+    container_api::{
+        BoxFuture, ContainerHandler, FormatSpec, Io, ItemInfo, MetadataUpdate, PlanBuilder,
+        StructureBuilder, WritePlan, MAX_SEGMENT_SIZE,
+    },
+    labels,
+    transfer::inflate,
+    ByteRange, Error, Item, ItemKind, Name, Result, Role, SegmentId, SegmentKind, Structure,
+    TransferEncoding, Updates,
+};
 
 const MAX_ENTRIES: usize = 1_000_000;
 const MAX_CLASSIC_ENTRIES: usize = 100_000;
@@ -82,17 +93,39 @@ pub const ID: &str = "pdf";
 struct PdfState {
     /// Whether the document can be edited, and what an edit needs to know.
     edit: write::State,
+    /// Whether the document is encrypted. It is then read, not written.
+    encrypted: bool,
+    /// The encrypted metadata streams, by where their payload starts: how to
+    /// decrypt and decode each.
+    encrypted_streams: Arc<BTreeMap<u64, (Cipher, Option<Decode>)>>,
 }
 
 impl PdfState {
     fn of(structure: &Structure) -> Result<&PdfState> {
-        structure
-            .attachment::<PdfState>()
+        container_api::attachment::<PdfState>(structure)
             .ok_or_else(|| invalid("structure was not parsed by the PDF handler"))
     }
 }
 
 impl ContainerHandler for PdfHandler {
+    /// The payload of the active revision's store stream. The stores of earlier
+    /// revisions are part of the document as it was signed then, so they stay
+    /// hashed, and only the active store can be excluded.
+    fn c2pa_data_hash_exclusions(
+        &self,
+        structure: &Structure,
+        item: &crate::Item,
+    ) -> Result<Vec<crate::ByteRange>> {
+        if item.label() == Some(labels::SUPERSEDED) {
+            return Err(invalid(
+                "only the active PDF revision's C2PA store is excluded from a data hash",
+            ));
+        }
+        item.extents()
+            .map(|extent| Ok(structure.segment(extent.segment())?.range()))
+            .collect()
+    }
+
     fn id(&self) -> &'static str {
         ID
     }
@@ -120,13 +153,42 @@ impl ContainerHandler for PdfHandler {
         io: Io,
         updates: &'a Updates,
     ) -> BoxFuture<'f, Result<WritePlan<'a>>> {
-        Box::pin(async move { plan(src_structure, io.len(), updates) })
+        Box::pin(async move {
+            let mut io = io;
+            let c2pa = c2pa_write(src_structure, &mut io, updates).await?;
+            plan(src_structure, io.len(), updates, c2pa)
+        })
+    }
+
+    fn decode_content(
+        &self,
+        structure: &Structure,
+        item: &Item,
+        stored: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let encrypted = PdfState::of(structure)?
+            .encrypted_streams
+            .get(&first_offset(item));
+        match encrypted {
+            Some((cipher, decode)) => {
+                let plain = cipher.decrypt(&stored)?;
+                decode
+                    .map_or(TransferEncoding::Identity, Decode::transfer)
+                    .decode(plain)
+            }
+            None => item.transfer().decode(stored),
+        }
     }
 
     fn check_patch(&self, structure: &Structure, item: &Item, len: usize) -> Result<()> {
         let state = PdfState::of(structure)?;
         if let Some(refusal) = state.edit.refusal() {
             return Err(refusal);
+        }
+        if state.encrypted_streams.contains_key(&first_offset(item)) {
+            return Err(Error::UnsupportedFeature(
+                "cannot patch encrypted PDF metadata in place",
+            ));
         }
         if *item.transfer() != TransferEncoding::Identity {
             return Err(Error::UnsupportedFeature(
@@ -142,16 +204,24 @@ impl ContainerHandler for PdfHandler {
     }
 }
 
+/// Where an item's payload starts: a PDF metadata item is one stream's payload.
+fn first_offset(item: &Item) -> u64 {
+    item.extents()
+        .next()
+        .map_or(0, |extent| extent.range().offset())
+}
+
 /// What a PDF metadata stream is.
 fn item_info(kind: ItemKind) -> ItemInfo {
     match kind {
         ItemKind::Xmp => ItemInfo::xmp(),
-        _ => ItemInfo::jumbf(),
+        _ => ItemInfo::c2pa(),
     }
 }
 
 /// Parse a PDF into a validated structure.
-pub fn parse<R: std::io::Read + std::io::Seek>(src: &mut R) -> Result<Structure> {
+#[cfg(test)]
+fn parse<R: std::io::Read + std::io::Seek>(src: &mut R) -> Result<Structure> {
     handler().parse(src)
 }
 
@@ -174,6 +244,14 @@ enum Entry {
 
 enum Xrefs {
     Classic(BTreeMap<u32, Entry>),
+    /// A classic table and the cross-reference stream its trailer's `XRefStm` names
+    /// (ISO 32000-2, 7.5.8.4). An object the table has in use is there; otherwise
+    /// the stream, which lists the objects in object streams, comes first. The table
+    /// usually lists those as free, so that older readers pass them over.
+    Hybrid {
+        table: BTreeMap<u32, Entry>,
+        stream: Box<Xrefs>,
+    },
     Stream {
         ranges: Vec<(u32, u32)>,
         widths: [usize; 3],
@@ -185,6 +263,10 @@ impl Xrefs {
     fn entry(&self, id: u32) -> Result<Option<Entry>> {
         match self {
             Self::Classic(entries) => Ok(entries.get(&id).copied()),
+            Self::Hybrid { table, stream } => match table.get(&id) {
+                Some(entry @ Entry::Normal { .. }) => Ok(Some(*entry)),
+                entry => Ok(stream.entry(id)?.or(entry.copied())),
+            },
             Self::Stream {
                 ranges,
                 widths,
@@ -240,8 +322,12 @@ struct CatalogMetadata {
     catalog: Dictionary,
     associated: Vec<Value>,
     active: Option<BTreeSet<Reference>>,
-    ranges: Vec<(ByteRange, ItemKind, Option<Decode>)>,
+    ranges: Vec<(ByteRange, ItemKind, Option<Decode>, Option<Cipher>)>,
 }
+
+/// A metadata stream: where its payload is, how it is encoded, and how it is
+/// encrypted.
+type StreamData = (ByteRange, Option<Decode>, Option<Cipher>);
 
 // ---------------------------------------------------------------------------
 // The parser
@@ -257,11 +343,20 @@ struct Parser<'io> {
     nodes: usize,
     objects: usize,
     xrefs: Vec<Xrefs>,
+    /// The `Root` each revision's trailer names, parallel to `xrefs` (newest first).
+    roots: Vec<Option<Reference>>,
+    /// How many of the newest revisions to look past: objects are found as the
+    /// document was at the revision `skip` back.
+    skip: usize,
     decoding_left: usize,
     resolving: BTreeSet<Reference>,
     object_stream: Option<ObjectStream>,
     trailer: Dictionary,
     next_id: u32,
+    /// The document's encryption, once opened.
+    security: Option<Security>,
+    /// The encryption dictionary, whose strings are not encrypted.
+    encrypt: Option<Reference>,
 }
 
 impl<'io> Parser<'io> {
@@ -273,11 +368,15 @@ impl<'io> Parser<'io> {
             nodes: 0,
             objects: 0,
             xrefs: Vec::new(),
+            roots: Vec::new(),
+            skip: 0,
             decoding_left: MAX_DECODE_WORK,
             resolving: BTreeSet::new(),
             object_stream: None,
             trailer: Dictionary::new(),
             next_id: 0,
+            security: None,
+            encrypt: None,
         }
     }
 
@@ -388,122 +487,37 @@ impl<'io> Parser<'io> {
                     )))
                 })
                 .await?;
-            let (mut trailer, section, highest) = match classic {
+            let (mut trailer, mut section, mut highest) = match classic {
                 Some((trailer, section, highest, entries, classic_entries)) => {
                     entry_count = entries;
                     classic_count = classic_entries;
                     (trailer, section, highest)
                 }
                 None => {
-                    let object = self.raw_object(offset, None).await?;
-                    let mut dict = object.value.dictionary()?;
-                    if !required(&mut dict, b"Type")?.is_name(b"XRef") {
-                        return Err(invalid(
-                            "startxref does not reference a cross-reference table",
-                        ));
-                    }
-                    let size = required(&mut dict, b"Size")?.integer()?;
-                    if size > u64::from(u32::MAX) {
-                        return Err(invalid("invalid trailer Size"));
-                    }
-                    let Value::Array(w) = required(&mut dict, b"W")? else {
-                        return Err(invalid("invalid xref widths"));
-                    };
-                    if w.len() != 3 {
-                        return Err(invalid("xref requires three field widths"));
-                    }
-                    let mut widths = [0usize; 3];
-                    for (target, value) in widths.iter_mut().zip(w) {
-                        let width = value.integer()?;
-                        if width > 8 {
-                            return Err(invalid("xref field width exceeds 8 bytes"));
-                        }
-                        *target = width as usize;
-                    }
-                    let row_size: usize = widths.iter().sum();
-                    if row_size == 0 {
-                        return Err(invalid("empty xref rows"));
-                    }
-                    let indices = match dict.remove(b"Index".as_slice()) {
-                        Some(Value::Array(indices)) => indices,
-                        None => vec![Value::Integer(0), Value::Integer(size)],
-                        _ => return Err(invalid("invalid xref Index")),
-                    };
-                    if indices.len() % 2 != 0 {
-                        return Err(invalid("odd xref Index length"));
-                    }
-                    let mut ranges = Vec::new();
-                    let mut end = 0;
-                    let mut rows = 0usize;
-                    let mut indices = indices.into_iter();
-                    while let Some(first) = indices.next() {
-                        let first = first.integer()?;
-                        let count = indices
-                            .next()
-                            .ok_or_else(|| invalid("missing xref count"))?
-                            .integer()?;
-                        let next = first
-                            .checked_add(count)
-                            .filter(|n| *n <= size)
-                            .ok_or_else(|| invalid("xref Index outside Size"))?;
-                        if first < end {
-                            return Err(invalid("unordered or overlapping xref Index"));
-                        }
-                        end = next;
-                        rows = rows
-                            .checked_add(
-                                usize::try_from(count)
-                                    .map_err(|_| invalid("xref count overflow"))?,
-                            )
-                            .filter(|n| *n <= MAX_ENTRIES)
-                            .ok_or_else(|| invalid("cross-reference entry limit exceeded"))?;
-                        ranges.push((first as u32, count as u32));
-                    }
-                    entry_count = entry_count
-                        .checked_add(rows)
-                        .filter(|n| *n <= MAX_ENTRIES)
-                        .ok_or_else(|| invalid("cross-reference entry limit exceeded"))?;
-                    let decoded_size = rows
-                        .checked_mul(row_size)
-                        .filter(|n| *n <= MAX_STRUCTURAL_STREAM)
-                        .ok_or_else(|| invalid("xref decoded size limit exceeded"))?;
-                    let decode = Decode::from_dictionary(&mut dict)?;
-                    let expected = if let Some(config) = decode.filter(|c| c.predictor != 1) {
-                        if decoded_size % config.columns as usize != 0 {
-                            return Err(invalid("xref predictor row mismatch"));
-                        }
-                        decoded_size
-                            .checked_add(decoded_size / config.columns as usize)
-                            .ok_or_else(|| invalid("xref predictor size overflow"))?
-                    } else {
-                        decoded_size
-                    };
-                    let data = self
-                        .structural_stream(object.stream, &mut dict, decode, Some(expected))
-                        .await?;
-                    if data.len() != decoded_size {
-                        return Err(invalid("xref decoded length mismatch"));
-                    }
-                    storage = storage
-                        .checked_add(data.len())
-                        .filter(|n| *n <= MAX_XREF_STORAGE)
-                        .ok_or_else(|| invalid("xref storage limit exceeded"))?;
-                    dict.insert(b"Size".to_vec(), Value::Integer(size));
-                    let highest = ranges
-                        .last()
-                        .and_then(|&(first, count)| count.checked_sub(1).map(|n| first + n));
-                    (
-                        dict,
-                        Xrefs::Stream {
-                            ranges,
-                            widths,
-                            data,
-                        },
-                        highest,
-                    )
+                    self.xref_stream(offset, &mut entry_count, &mut storage)
+                        .await?
                 }
             };
-            let size = required(&mut trailer, b"Size")?.integer()?;
+            let mut size = required(&mut trailer, b"Size")?.integer()?;
+            // A hybrid-reference section (PDF 1.5): the classic table, then the
+            // cross-reference stream for what only newer readers see.
+            if let Some(value) = trailer.remove(b"XRefStm".as_slice()) {
+                let Xrefs::Classic(table) = section else {
+                    return Err(invalid("XRefStm outside a classic trailer"));
+                };
+                let at = value.integer()?;
+                if !visited.insert(at) {
+                    return Err(invalid("cyclic cross-reference chain"));
+                }
+                let (mut dict, stream, stream_highest) =
+                    self.xref_stream(at, &mut entry_count, &mut storage).await?;
+                size = size.max(required(&mut dict, b"Size")?.integer()?);
+                highest = highest.max(stream_highest);
+                section = Xrefs::Hybrid {
+                    table,
+                    stream: Box::new(stream),
+                };
+            }
             if size > u64::from(u32::MAX) || highest.is_some_and(|id| u64::from(id) >= size) {
                 return Err(invalid("invalid trailer Size"));
             }
@@ -519,26 +533,18 @@ impl<'io> Parser<'io> {
                     }
                 }
             }
-            if trailer
-                .get(b"Encrypt".as_slice())
-                .is_some_and(|v| !matches!(v, Value::Null))
-            {
-                return Err(Error::UnsupportedFeature("encrypted PDF"));
-            }
-            if trailer.contains_key(b"XRefStm".as_slice()) {
-                return Err(Error::UnsupportedFeature(
-                    "PDF hybrid cross-reference streams",
-                ));
-            }
+            let mut this_root = None;
             if let Some(value) = trailer.remove(b"Root".as_slice()) {
                 let Value::Reference(reference) = value else {
                     return Err(invalid("Root must be indirect"));
                 };
+                this_root = Some(reference);
                 if root.is_none() {
                     root = Some(reference);
                 }
             }
             self.xrefs.push(section);
+            self.roots.push(this_root);
             match trailer.remove(b"Prev".as_slice()) {
                 None => return root.ok_or_else(|| invalid("missing document Root")),
                 Some(value) => {
@@ -547,6 +553,164 @@ impl<'io> Parser<'io> {
             }
         }
         Err(invalid("revision limit exceeded"))
+    }
+
+    /// Open the document's encryption, if the latest trailer names one. Run after
+    /// the cross-reference chain is read and before any object is decrypted:
+    /// cross-reference streams and the encryption dictionary are not encrypted.
+    async fn open_security(&mut self) -> Result<()> {
+        let encrypt = match self.trailer.get(b"Encrypt".as_slice()).cloned() {
+            None | Some(Value::Null) => return Ok(()),
+            Some(Value::Reference(reference)) => {
+                self.encrypt = Some(reference);
+                self.resolve(Value::Reference(reference)).await?
+            }
+            Some(value) => value,
+        };
+        let dict = encrypt.dictionary()?;
+        let id = match self.trailer.get(b"ID".as_slice()) {
+            Some(Value::Array(ids)) => match ids.first() {
+                Some(Value::Bytes(id)) => id.clone(),
+                _ => return Err(invalid("invalid trailer ID")),
+            },
+            _ => Vec::new(),
+        };
+        self.security = Some(Security::open(&dict, &id)?);
+        Ok(())
+    }
+
+    /// How a stream of `content` in object `reference` is encrypted, or `None` if
+    /// it is not. A stream with a crypt filter of its own is not: only the
+    /// Identity filter is supported.
+    fn stream_cipher(
+        &self,
+        dict: &Dictionary,
+        content: Content,
+        reference: Reference,
+    ) -> Option<Cipher> {
+        let security = self.security.as_ref()?;
+        let crypt = match dict.get(b"Filter".as_slice()) {
+            Some(Value::Name(name)) => name == b"Crypt",
+            Some(Value::Array(filters)) => filters.iter().any(|f| f.is_name(b"Crypt")),
+            _ => false,
+        };
+        if crypt {
+            return None;
+        }
+        security.stream(content, reference)
+    }
+
+    /// The cross-reference stream at `offset`: its dictionary, entries and highest
+    /// object number. Counts its entries and storage against the parse budgets.
+    async fn xref_stream(
+        &mut self,
+        offset: u64,
+        entry_count: &mut usize,
+        storage: &mut usize,
+    ) -> Result<(Dictionary, Xrefs, Option<u32>)> {
+        let object = self.raw_object(offset, None).await?;
+        let mut dict = object.value.dictionary()?;
+        if !required(&mut dict, b"Type")?.is_name(b"XRef") {
+            return Err(invalid(
+                "startxref does not reference a cross-reference table",
+            ));
+        }
+        let size = required(&mut dict, b"Size")?.integer()?;
+        if size > u64::from(u32::MAX) {
+            return Err(invalid("invalid trailer Size"));
+        }
+        let Value::Array(w) = required(&mut dict, b"W")? else {
+            return Err(invalid("invalid xref widths"));
+        };
+        if w.len() != 3 {
+            return Err(invalid("xref requires three field widths"));
+        }
+        let mut widths = [0usize; 3];
+        for (target, value) in widths.iter_mut().zip(w) {
+            let width = value.integer()?;
+            if width > 8 {
+                return Err(invalid("xref field width exceeds 8 bytes"));
+            }
+            *target = width as usize;
+        }
+        let row_size: usize = widths.iter().sum();
+        if row_size == 0 {
+            return Err(invalid("empty xref rows"));
+        }
+        let indices = match dict.remove(b"Index".as_slice()) {
+            Some(Value::Array(indices)) => indices,
+            None => vec![Value::Integer(0), Value::Integer(size)],
+            _ => return Err(invalid("invalid xref Index")),
+        };
+        if indices.len() % 2 != 0 {
+            return Err(invalid("odd xref Index length"));
+        }
+        let mut ranges = Vec::new();
+        let mut end = 0;
+        let mut rows = 0usize;
+        let mut indices = indices.into_iter();
+        while let Some(first) = indices.next() {
+            let first = first.integer()?;
+            let count = indices
+                .next()
+                .ok_or_else(|| invalid("missing xref count"))?
+                .integer()?;
+            let next = first
+                .checked_add(count)
+                .filter(|n| *n <= size)
+                .ok_or_else(|| invalid("xref Index outside Size"))?;
+            if first < end {
+                return Err(invalid("unordered or overlapping xref Index"));
+            }
+            end = next;
+            rows = rows
+                .checked_add(usize::try_from(count).map_err(|_| invalid("xref count overflow"))?)
+                .filter(|n| *n <= MAX_ENTRIES)
+                .ok_or_else(|| invalid("cross-reference entry limit exceeded"))?;
+            ranges.push((first as u32, count as u32));
+        }
+        *entry_count = entry_count
+            .checked_add(rows)
+            .filter(|n| *n <= MAX_ENTRIES)
+            .ok_or_else(|| invalid("cross-reference entry limit exceeded"))?;
+        let decoded_size = rows
+            .checked_mul(row_size)
+            .filter(|n| *n <= MAX_STRUCTURAL_STREAM)
+            .ok_or_else(|| invalid("xref decoded size limit exceeded"))?;
+        let decode = Decode::from_dictionary(&mut dict)?;
+        let expected = if let Some(config) = decode.filter(|c| c.predictor != 1) {
+            if decoded_size % config.columns as usize != 0 {
+                return Err(invalid("xref predictor row mismatch"));
+            }
+            decoded_size
+                .checked_add(decoded_size / config.columns as usize)
+                .ok_or_else(|| invalid("xref predictor size overflow"))?
+        } else {
+            decoded_size
+        };
+        let data = self
+            .structural_stream(object.stream, &mut dict, decode, Some(expected), None)
+            .await?;
+        if data.len() != decoded_size {
+            return Err(invalid("xref decoded length mismatch"));
+        }
+        *storage = storage
+            .checked_add(data.len())
+            .filter(|n| *n <= MAX_XREF_STORAGE)
+            .ok_or_else(|| invalid("xref storage limit exceeded"))?;
+        dict.insert(b"Size".to_vec(), Value::Integer(size));
+        let highest = ranges
+            .last()
+            .and_then(|&(first, count)| count.checked_sub(1).map(|n| first + n));
+        Ok((
+            dict,
+            Xrefs::Stream {
+                ranges,
+                widths,
+                data,
+            },
+            highest,
+        ))
     }
 
     /// Resolve an indirect reference to its object. Boxed because an object stream is
@@ -562,7 +726,18 @@ impl<'io> Parser<'io> {
             }
             let result = match self.entry(reference.0) {
                 Ok(Entry::Normal { offset, generation }) if generation == reference.1 => {
-                    self.raw_object(offset, Some(reference)).await
+                    let object = self.raw_object(offset, Some(reference)).await;
+                    match &self.security {
+                        Some(security) if self.encrypt != Some(reference) => {
+                            object.and_then(|mut object| {
+                                security
+                                    .strings(reference)
+                                    .decrypt_strings(&mut object.value)?;
+                                Ok(object)
+                            })
+                        }
+                        _ => object,
+                    }
                 }
                 Ok(Entry::Compressed { container, index }) if reference.1 == 0 => {
                     self.compressed_object(reference.0, container, index).await
@@ -576,7 +751,7 @@ impl<'io> Parser<'io> {
     }
 
     fn entry(&self, id: u32) -> Result<Entry> {
-        for section in &self.xrefs {
+        for section in &self.xrefs[self.skip..] {
             if let Some(entry) = section.entry(id)? {
                 return Ok(entry);
             }
@@ -654,6 +829,7 @@ impl<'io> Parser<'io> {
         dict: &mut Dictionary,
         decode: Option<Decode>,
         expected: Option<usize>,
+        cipher: Option<Cipher>,
     ) -> Result<Vec<u8>> {
         let range = self.stream_range(offset, dict, expected.is_some()).await?;
         let encoded =
@@ -666,7 +842,10 @@ impl<'io> Parser<'io> {
         self.decoding_left -= encoded;
         let limit = MAX_STRUCTURAL_STREAM.min(self.decoding_left);
         let limit = expected.map_or(limit, |size| size.min(limit));
-        let raw = self.io.read_vec(range.offset(), encoded).await?;
+        let mut raw = self.io.read_vec(range.offset(), encoded).await?;
+        if let Some(cipher) = cipher {
+            raw = cipher.decrypt(&raw)?;
+        }
         if let Some(config) = decode {
             let data = inflate(&raw, limit, expected)?;
             self.decoding_left -= data.len();
@@ -699,9 +878,10 @@ impl<'io> Parser<'io> {
             if count > MAX_OBJECT_STREAM_ENTRIES {
                 return Err(invalid("object stream entry limit exceeded"));
             }
+            let cipher = self.stream_cipher(&dict, Content::Other, (container, 0));
             let decode = Decode::from_dictionary(&mut dict)?;
             let data = self
-                .structural_stream(object.stream, &mut dict, decode, None)
+                .structural_stream(object.stream, &mut dict, decode, None, cipher)
                 .await?;
             let first = usize::try_from(first)
                 .ok()
@@ -796,11 +976,7 @@ impl<'io> Parser<'io> {
     }
 
     /// A metadata stream of the catalog: where its data is and how it is encoded.
-    async fn stream(
-        &mut self,
-        value: Value,
-        kind: ItemKind,
-    ) -> Result<(ByteRange, Option<Decode>)> {
+    async fn stream(&mut self, value: Value, kind: ItemKind) -> Result<StreamData> {
         let Value::Reference(reference) = value else {
             return Err(invalid("stream must be indirect"));
         };
@@ -823,12 +999,18 @@ impl<'io> Parser<'io> {
         if kind == ItemKind::Xmp && !required(&mut dict, b"Subtype")?.is_name(b"XML") {
             return Err(invalid("XMP stream must have XML subtype"));
         }
+        let content = if kind == ItemKind::Xmp {
+            Content::Metadata
+        } else {
+            Content::EmbeddedFile
+        };
+        let cipher = self.stream_cipher(&dict, content, reference);
         let decode = Decode::from_dictionary(&mut dict)?;
         let range = self.stream_range(object.stream, &mut dict, false).await?;
         if range.len() > MAX_SEGMENT_SIZE {
             return Err(invalid("metadata stream exceeds 256 MiB limit"));
         }
-        Ok((range, decode))
+        Ok((range, decode, cipher))
     }
 
     /// The current catalog's XMP stream and document-level C2PA store.
@@ -842,72 +1024,146 @@ impl<'io> Parser<'io> {
             return Err(invalid("Root is not a Catalog"));
         }
         let mut ranges = Vec::new();
-        let mut associated = Vec::new();
         let mut active = Some(BTreeSet::new());
         if let Some(value) = catalog.get(b"Metadata".as_slice()).cloned() {
             if !matches!(value, Value::Null) {
-                let (range, decode) = self.stream(value, ItemKind::Xmp).await?;
-                ranges.push((range, ItemKind::Xmp, decode));
+                let (range, decode, cipher) = self.stream(value, ItemKind::Xmp).await?;
+                ranges.push((range, ItemKind::Xmp, decode, cipher));
             }
         }
-        if let Some(value) = catalog.get(b"AF".as_slice()).cloned() {
-            let values = match self.resolve(value.clone()).await? {
-                Value::Array(values) => values,
-                Value::Null => Vec::new(),
-                Value::Dictionary(_) => vec![value],
-                _ => return Err(invalid("invalid Catalog AF")),
-            };
-            for value in &values {
-                let mut spec = self.resolve(value.clone()).await?.dictionary()?;
-                let Some(relationship) = spec.remove(b"AFRelationship".as_slice()) else {
-                    continue;
-                };
-                let relationship = self.resolve(relationship).await?;
-                if !matches!(relationship, Value::Name(_)) {
-                    return Err(invalid("AFRelationship must be a name"));
-                }
-                if !relationship.is_name(b"C2PA_Manifest") {
-                    continue;
-                }
-                match value {
-                    Value::Reference(reference) => {
-                        if let Some(active) = &mut active {
-                            active.insert(*reference);
-                        }
-                    }
-                    _ => active = None,
-                }
-                if ranges.iter().any(|(_, kind, _)| *kind == ItemKind::Jumbf) {
-                    return Err(invalid("multiple document-level C2PA manifests"));
-                }
-                if let Some(subtype) = spec.remove(b"Subtype".as_slice()) {
-                    if !subtype.is_name(b"application/c2pa") {
-                        return Err(invalid("C2PA file specification has wrong subtype"));
-                    }
-                }
-                let ef_value = required(&mut spec, b"EF")?;
-                let mut ef = self.resolve(ef_value).await?.dictionary()?;
-                let stream = match (ef.remove(b"F".as_slice()), ef.remove(b"UF".as_slice())) {
-                    (Some(Value::Reference(f)), Some(Value::Reference(uf))) if f == uf => {
-                        Value::Reference(f)
-                    }
-                    (Some(_), Some(_)) => {
-                        return Err(invalid("conflicting embedded file references"))
-                    }
-                    (Some(value), None) | (None, Some(value)) => value,
-                    (None, None) => return Err(invalid("missing C2PA embedded file")),
-                };
-                let (range, decode) = self.stream(stream, ItemKind::Jumbf).await?;
-                ranges.push((range, ItemKind::Jumbf, decode));
-            }
-            associated = values;
+        let associated = self.associated(&catalog).await?;
+        let stores = self.stores(&associated, &mut active).await?;
+        if stores.len() > 1 {
+            return Err(invalid("multiple document-level C2PA manifests"));
         }
+        ranges.extend(
+            stores
+                .into_iter()
+                .map(|(range, decode, cipher)| (range, ItemKind::C2pa, decode, cipher)),
+        );
         Ok(CatalogMetadata {
             catalog,
             associated,
             active,
             ranges,
         })
+    }
+
+    /// The catalog's `/AF` entries.
+    async fn associated(&mut self, catalog: &Dictionary) -> Result<Vec<Value>> {
+        let Some(value) = catalog.get(b"AF".as_slice()).cloned() else {
+            return Ok(Vec::new());
+        };
+        Ok(match self.resolve(value.clone()).await? {
+            Value::Array(values) => values,
+            Value::Null => Vec::new(),
+            Value::Dictionary(_) => vec![value],
+            _ => return Err(invalid("invalid Catalog AF")),
+        })
+    }
+
+    /// The C2PA stores among associated files, in order. `active` collects the file
+    /// specifications, or is `None` once one is not an indirect reference.
+    async fn stores(
+        &mut self,
+        values: &[Value],
+        active: &mut Option<BTreeSet<Reference>>,
+    ) -> Result<Vec<StreamData>> {
+        let mut stores = Vec::new();
+        for value in values {
+            let mut spec = self.resolve(value.clone()).await?.dictionary()?;
+            let Some(relationship) = spec.remove(b"AFRelationship".as_slice()) else {
+                continue;
+            };
+            let relationship = self.resolve(relationship).await?;
+            if !matches!(relationship, Value::Name(_)) {
+                return Err(invalid("AFRelationship must be a name"));
+            }
+            if !relationship.is_name(b"C2PA_Manifest") {
+                continue;
+            }
+            match value {
+                Value::Reference(reference) => {
+                    if let Some(active) = active {
+                        active.insert(*reference);
+                    }
+                }
+                _ => *active = None,
+            }
+            if let Some(subtype) = spec.remove(b"Subtype".as_slice()) {
+                if !subtype.is_name(b"application/c2pa") {
+                    return Err(invalid("C2PA file specification has wrong subtype"));
+                }
+            }
+            let ef_value = required(&mut spec, b"EF")?;
+            let mut ef = self.resolve(ef_value).await?.dictionary()?;
+            let stream = match (ef.remove(b"F".as_slice()), ef.remove(b"UF".as_slice())) {
+                (Some(Value::Reference(f)), Some(Value::Reference(uf))) if f == uf => {
+                    Value::Reference(f)
+                }
+                (Some(_), Some(_)) => return Err(invalid("conflicting embedded file references")),
+                (Some(value), None) | (None, Some(value)) => value,
+                (None, None) => return Err(invalid("missing C2PA embedded file")),
+            };
+            stores.push(self.stream(stream, ItemKind::C2pa).await?);
+        }
+        Ok(stores)
+    }
+
+    /// The C2PA stores of the revisions before the latest, other than the one at
+    /// `active`. C2PA reads the stores of all revisions as one, so these come before
+    /// the latest revision's store.
+    ///
+    /// The walk goes back from the latest revision and ends at one whose catalog
+    /// lists no store: the store was removed there, and what came before is not
+    /// part of what follows. A revision that adds more than one store has none of
+    /// them counted, and a revision that cannot be read is passed over; neither
+    /// fails the document.
+    async fn earlier_stores(&mut self, active: u64) -> Result<Vec<StreamData>> {
+        let mut found = Vec::new();
+        let mut seen = BTreeSet::from([active]);
+        for index in 1..self.xrefs.len() {
+            let Some(root) = self.roots[index] else {
+                continue;
+            };
+            self.skip = index;
+            self.object_stream = None;
+            let result = self.revision_stores(root).await;
+            self.skip = 0;
+            self.object_stream = None;
+            let mut stores = match result {
+                Ok(stores) => stores,
+                Err(Error::InvalidFormat(_) | Error::UnsupportedFeature(_)) => continue,
+                Err(error) => return Err(error),
+            };
+            // An empty stream holds nothing.
+            stores.retain(|(range, _, _)| !range.is_empty());
+            if stores.is_empty() {
+                break;
+            }
+            let mut added = stores
+                .into_iter()
+                .filter(|(range, _, _)| !seen.contains(&range.offset()));
+            if let (Some(store), None) = (added.next(), added.next()) {
+                seen.insert(store.0.offset());
+                found.push(store);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The C2PA stores the catalog `root` lists, as the document was at the revision
+    /// `skip` back.
+    async fn revision_stores(&mut self, root: Reference) -> Result<Vec<StreamData>> {
+        let catalog = self.resolve(Value::Reference(root)).await?.dictionary()?;
+        if !catalog
+            .get(b"Type".as_slice())
+            .is_some_and(|value| value.is_name(b"Catalog"))
+        {
+            return Err(invalid("Root is not a Catalog"));
+        }
+        let values = self.associated(&catalog).await?;
+        self.stores(&values, &mut None).await
     }
 }
 
@@ -938,6 +1194,8 @@ async fn parse_with(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Result<St
 
     let mut parser = Parser::new(&mut io, size);
     let root = parser.xrefs(offset).await?;
+    parser.open_security().await?;
+    let encrypted = parser.security.is_some();
     let found = parser.metadata(root).await?;
     let edit = write::context(
         &mut parser,
@@ -948,14 +1206,29 @@ async fn parse_with(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Result<St
         found.active,
     )
     .await?;
-    let mut ranges = found.ranges;
-    ranges.sort_by_key(|(range, _, _)| range.offset());
+    let mut ranges: Vec<_> = found
+        .ranges
+        .into_iter()
+        .map(|(range, kind, decode, cipher)| (range, kind, decode, cipher, false))
+        .collect();
+    // A removed store stays removed: earlier ones count only beside a current one,
+    // and an empty stream holds nothing.
+    let current = ranges
+        .iter()
+        .find(|r| r.1 == ItemKind::C2pa && !r.0.is_empty())
+        .map(|r| r.0);
+    if let Some(active) = current {
+        for (range, decode, cipher) in parser.earlier_stores(active.offset()).await? {
+            ranges.push((range, ItemKind::C2pa, decode, cipher, true));
+        }
+    }
+    ranges.sort_by_key(|(range, ..)| range.offset());
 
     let mut b = StructureBuilder::new(handler, "application/pdf", size);
     b.push_span(SegmentKind::Preamble, Name::None, HEADER_LEN as u32, 0, 0)?;
     let mut end = HEADER_LEN;
-    let state = PdfState { edit };
-    for (range, kind, decode) in ranges {
+    let mut encrypted_streams = BTreeMap::new();
+    for (range, kind, decode, cipher, superseded) in ranges {
         // An empty stream holds nothing to expose.
         if range.is_empty() {
             continue;
@@ -966,21 +1239,34 @@ async fn parse_with(handler: Arc<dyn ContainerHandler>, mut io: Io) -> Result<St
         if range.offset() > end {
             b.push_span(SegmentKind::Other, Name::None, 0, range.offset() - end, 0)?;
         }
-        let transfer = decode.map_or(TransferEncoding::Identity, Decode::transfer);
-        b.push_item(
-            SegmentKind::Metadata,
-            Name::None,
-            0,
-            range.len(),
-            0,
-            item_info(kind).transfer(transfer),
-        )?;
+        // The bytes of an encrypted stream are the encrypted ones, which is what a
+        // hash covers; reading its content decrypts and then decodes them.
+        let transfer = match &cipher {
+            Some(cipher) => TransferEncoding::unknown(cipher.method().label())
+                .ok_or_else(|| invalid("invalid crypt method label"))?,
+            None => decode.map_or(TransferEncoding::Identity, Decode::transfer),
+        };
+        if let Some(cipher) = cipher {
+            encrypted_streams.insert(range.offset(), (cipher, decode));
+        }
+        let mut info = item_info(kind).transfer(transfer);
+        // The bytes of an earlier revision are ordinary data to a hash of the file.
+        let mut segment = SegmentKind::Metadata;
+        if superseded {
+            info = info.label(labels::SUPERSEDED);
+            segment = SegmentKind::Other;
+        }
+        b.push_item(segment, Name::None, 0, range.len(), 0, info)?;
         end = range.end();
     }
     if end < size {
         b.push_span(SegmentKind::Other, Name::None, 0, size - end, 0)?;
     }
-    b.attach(state);
+    b.attach(PdfState {
+        edit,
+        encrypted,
+        encrypted_streams: Arc::new(encrypted_streams),
+    });
     b.finish()
 }
 
@@ -1023,18 +1309,64 @@ fn flush<'a>(b: &mut PlanBuilder<'_, 'a>, run: &mut Vec<Text<'a>>) -> Result<()>
     Ok(())
 }
 
+/// What a revision holds of the C2PA store `updates` asks for.
+///
+/// C2PA reads the stores of a PDF's revisions as one, so a revision holds only the
+/// manifests it adds, never the earlier ones again. A new store is therefore the
+/// store the file already has, extended: its addition is written. One that adds
+/// nothing, does not extend the existing store, or is not JUMBF so cannot be
+/// compared with it, is refused, since the only way to write it would be to repeat
+/// the earlier manifests. An existing store that is not JUMBF has no manifests to
+/// repeat, so the new store is written as it is.
+async fn c2pa_write<'a>(
+    src: &Structure,
+    io: &mut Io,
+    updates: &'a Updates,
+) -> Result<write::C2pa<'a>> {
+    let full = match updates.c2pa() {
+        MetadataUpdate::Keep => return Ok(write::C2pa::Keep),
+        MetadataUpdate::Remove => return Ok(write::C2pa::Remove),
+        MetadataUpdate::Set(full) => full,
+    };
+    let Some(existing) = src.c2pa_store_async(io).await? else {
+        return Ok(write::C2pa::Set(Cow::Borrowed(full.as_slice())));
+    };
+    if *full == existing {
+        return Err(Error::UnsupportedFeature(
+            "the PDF C2PA store has no manifests the file does not already have",
+        ));
+    }
+    // Comparing the store with itself fails exactly when its manifests cannot be
+    // told apart, and then there is nothing earlier to repeat.
+    if crate::jumbf::addition_to(&existing, &existing).is_err() {
+        return Ok(write::C2pa::Set(Cow::Borrowed(full.as_slice())));
+    }
+    match crate::jumbf::addition_to(&existing, full) {
+        Ok(Some(delta)) => Ok(write::C2pa::Set(Cow::Owned(delta))),
+        _ => Err(Error::UnsupportedFeature(
+            "a new PDF C2PA store must extend the existing store: earlier manifests cannot be rewritten or repeated",
+        )),
+    }
+}
+
 /// A write is the whole source, unchanged, then an appended revision. In the output,
 /// a metadata stream the catalog no longer points at is just bytes, so those are
-/// merged into the text around them, as parsing the output sees it.
-fn plan<'a>(src: &Structure, source_len: u64, updates: &'a Updates) -> Result<WritePlan<'a>> {
+/// merged into the text around them, as parsing the output sees it. The exception
+/// is a C2PA store, when the revision gives another: earlier stores are still
+/// read, as `superseded` items.
+fn plan<'a>(
+    src: &Structure,
+    source_len: u64,
+    updates: &'a Updates,
+    c2pa: write::C2pa<'a>,
+) -> Result<WritePlan<'a>> {
     if source_len != src.total_size() {
         return Err(invalid("source size changed since parsing"));
     }
     let state = PdfState::of(src)?;
     let segments = src.segments();
     let mut b = PlanBuilder::new(src);
-    let noop = matches!(updates.xmp(), MetadataUpdate::Keep)
-        && matches!(updates.jumbf(), MetadataUpdate::Keep);
+    let noop = matches!(updates.xmp(), MetadataUpdate::Keep) && matches!(c2pa, write::C2pa::Keep);
     if noop {
         for i in 0..segments.len() {
             b.copy_segment(SegmentId::from_index(i)?)?;
@@ -1049,18 +1381,20 @@ fn plan<'a>(src: &Structure, source_len: u64, updates: &'a Updates) -> Result<Wr
     let write::State::Ready(context) = &state.edit else {
         return Err(invalid("missing editable PDF context"));
     };
-    let revision = write::revision(context, src.total_size(), updates)?;
+    let revision = write::revision(context, src.total_size(), updates, &c2pa)?;
 
     let keeps = |kind: ItemKind| {
-        matches!(
-            if kind == ItemKind::Xmp {
-                updates.xmp()
-            } else {
-                updates.jumbf()
-            },
-            MetadataUpdate::Keep
-        )
+        if kind == ItemKind::Xmp {
+            matches!(updates.xmp(), MetadataUpdate::Keep)
+        } else {
+            matches!(c2pa, write::C2pa::Keep)
+        }
     };
+    // With a new store, the earlier ones are read before it. An empty one is nothing.
+    let supersedes = matches!(&c2pa, write::C2pa::Set(data) if !data.is_empty());
+    // Encrypted streams keep their offsets in the output, which begins with the
+    // source unchanged; new ones are added where they land.
+    let mut encrypted_streams = (*state.encrypted_streams).clone();
     let mut run: Vec<Text<'a>> = Vec::new();
     for (i, seg) in segments.iter().enumerate() {
         let id = SegmentId::from_index(i)?;
@@ -1068,8 +1402,16 @@ fn plan<'a>(src: &Structure, source_len: u64, updates: &'a Updates) -> Result<Wr
             b.copy_segment(id)?;
             continue;
         }
-        match src.items_in(id).next().map(|e| e.kind()) {
-            Some(kind @ (ItemKind::Xmp | ItemKind::Jumbf)) if keeps(kind) => {
+        match src.items_in(id).next() {
+            Some(item) if item.kind() == ItemKind::C2pa && supersedes => {
+                flush(&mut b, &mut run)?;
+                let earlier = b.shape(SegmentKind::Other, Name::None, 0, seg.range().len(), 0)?;
+                b.copy(earlier, Role::Payload, seg.range());
+                b.item(item.info().clone().label(labels::SUPERSEDED), &[earlier])?;
+            }
+            Some(item)
+                if matches!(item.kind(), ItemKind::Xmp | ItemKind::C2pa) && keeps(item.kind()) =>
+            {
                 flush(&mut b, &mut run)?;
                 b.copy_segment(id)?;
             }
@@ -1079,29 +1421,41 @@ fn plan<'a>(src: &Structure, source_len: u64, updates: &'a Updates) -> Result<Wr
     for piece in revision.pieces {
         match piece {
             write::Piece::Syntax(bytes) => run.push(Text::Put(Cow::Owned(bytes))),
-            write::Piece::Stream(kind) => {
-                let data = match if kind == ItemKind::Xmp {
-                    updates.xmp()
-                } else {
-                    updates.jumbf()
-                } {
-                    MetadataUpdate::Set(data) => data.as_slice(),
+            write::Piece::Stream(kind, encrypted) => {
+                let plain: Cow<'a, [u8]> = match (kind, &c2pa) {
+                    (ItemKind::C2pa, write::C2pa::Set(data)) => data.clone(),
+                    (ItemKind::Xmp, _) => match updates.xmp() {
+                        MetadataUpdate::Set(data) => Cow::Borrowed(data.as_slice()),
+                        _ => return Err(invalid("write plan payload missing")),
+                    },
                     _ => return Err(invalid("write plan payload missing")),
                 };
                 // An empty stream holds nothing to expose.
-                if !data.is_empty() {
-                    flush(&mut b, &mut run)?;
-                    let id =
-                        b.put_segment(SegmentKind::Metadata, Name::None, &[][..], data, &[][..])?;
-                    b.item(item_info(kind), &[id])?;
+                if plain.is_empty() {
+                    continue;
                 }
+                let (data, info) = match encrypted {
+                    Some((offset, bytes, cipher)) => {
+                        let transfer = TransferEncoding::unknown(cipher.method().label())
+                            .ok_or_else(|| invalid("invalid crypt method label"))?;
+                        encrypted_streams.insert(offset, (cipher, None));
+                        (Cow::Owned(bytes), item_info(kind).transfer(transfer))
+                    }
+                    None => (plain, item_info(kind)),
+                };
+                flush(&mut b, &mut run)?;
+                let id =
+                    b.put_segment(SegmentKind::Metadata, Name::None, &[][..], data, &[][..])?;
+                b.item(info, &[id])?;
             }
         }
     }
     flush(&mut b, &mut run)?;
-    b.carry_items(|_| true);
+    b.carry_items(|item| !(supersedes && item.kind() == ItemKind::C2pa));
     b.attach(PdfState {
         edit: write::State::Ready(Arc::new(revision.context)),
+        encrypted: state.encrypted,
+        encrypted_streams: Arc::new(encrypted_streams),
     });
     b.finish()
 }
@@ -1127,8 +1481,9 @@ async fn startxref(io: &mut Io, size: u64) -> Result<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::io::Cursor;
+
+    use super::*;
 
     #[test]
     fn the_fixture_exposes_its_xmp() {
