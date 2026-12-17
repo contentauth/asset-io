@@ -307,6 +307,84 @@ fn flate_metadata_is_decoded_only_on_request() {
 }
 
 #[test]
+fn repeated_flate_filters_are_decoded_layer_by_layer() {
+    let mut pdf = metadata_pdf();
+    let content = b"layered manifest";
+    let two = deflate(&deflate(content));
+    pdf.stream(
+        5,
+        &format!(
+            "/Type /EmbeddedFile /Length {} /Filter [/FlateDecode /FlateDecode] \
+             /DecodeParms [null << >>]",
+            two.len()
+        ),
+        &two,
+    );
+    let xmp = deflate(&deflate(&deflate(b"<layered-xmp/>")));
+    pdf.stream(
+        2,
+        &format!(
+            "/Type /Metadata /Subtype /XML /Length {} /Filter [/FlateDecode /Fl /FlateDecode]",
+            xmp.len()
+        ),
+        &xmp,
+    );
+    pdf.finish("/Root 1 0 R");
+    let mut asset = Asset::from_source(Cursor::new(pdf.bytes)).unwrap();
+    assert_eq!(asset.jumbf().unwrap().as_deref(), Some(content.as_slice()));
+    assert_eq!(
+        asset.xmp().unwrap().as_deref(),
+        Some(b"<layered-xmp/>".as_slice())
+    );
+    // The item holds the stored bytes, which the core cannot decode by itself.
+    let item = asset.structure.require_item(ItemKind::C2pa).unwrap();
+    assert_eq!(item.transfer().unknown_name(), Some("FlateDecode*2"));
+    assert_eq!(
+        asset.structure.read_item(&mut asset.source, item).unwrap(),
+        two
+    );
+
+    // Only repeated, parameterless Flate is supported, up to eight layers.
+    let refused = |filter: &str, parameters: &str, data: &[u8]| {
+        let mut pdf = metadata_pdf();
+        pdf.stream(
+            5,
+            &format!(
+                "/Type /EmbeddedFile /Length {} /Filter {filter} {parameters}",
+                data.len()
+            ),
+            data,
+        );
+        pdf.finish("/Root 1 0 R");
+        Asset::from_source(Cursor::new(pdf.bytes)).and_then(|mut asset| asset.jumbf())
+    };
+    let nine = (0..9).fold(content.to_vec(), |data, _| deflate(&data));
+    let eight = (0..8).fold(content.to_vec(), |data, _| deflate(&data));
+    assert_eq!(
+        refused(&format!("[{}]", "/FlateDecode ".repeat(8)), "", &eight)
+            .unwrap()
+            .as_deref(),
+        Some(content.as_slice())
+    );
+    for (filter, parameters, data) in [
+        (format!("[{}]", "/FlateDecode ".repeat(9)), "", &nine),
+        ("[/FlateDecode /DCTDecode]".to_owned(), "", &two),
+        (
+            "[/FlateDecode /FlateDecode]".to_owned(),
+            "/DecodeParms [<< /Predictor 12 /Columns 3 >> null]",
+            &two,
+        ),
+    ] {
+        assert!(matches!(
+            refused(&filter, parameters, data),
+            Err(Error::UnsupportedFeature(_))
+        ));
+    }
+    let one_layer = deflate(content);
+    assert!(refused("[/FlateDecode /FlateDecode]", "", &one_layer).is_err());
+}
+
+#[test]
 fn compressed_cross_references_support_predictors_and_legacy_sync_flush() {
     for predictor in [false, true] {
         for sync_flush in [false, true] {
@@ -727,7 +805,6 @@ fn rejects_unsupported_features_explicitly() {
     }
     for extra in [
         "/Filter [/ASCII85Decode]",
-        "/Filter [/FlateDecode /FlateDecode]",
         "/Filter [/FlateDecode /Crypt]",
         "/Filter [/Crypt /FlateDecode] /DecodeParms [null null]",
         "/F (remote.pdf)",

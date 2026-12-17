@@ -221,12 +221,12 @@ fn rejects_bad_tags() {
 }
 
 #[test]
-fn unreadable_tags_pass_through_untouched() {
+fn unwritable_tags_pass_through_untouched_and_refuse_metadata() {
     let hidden = geob(4, "application/c2pa", b"hidden");
     let cases = [
-        cat(&[&tag(4, 0x80, std::slice::from_ref(&hidden), 0), &mp3()]), // unsynchronised
-        cat(&[&tag(4, 0x40, std::slice::from_ref(&hidden), 0), &mp3()]), // extended header
-        cat(&[&tag(4, 0x01, &[hidden], 0), &mp3()]),                     // unknown flag
+        cat(&[&tag(4, 0x01, std::slice::from_ref(&hidden), 0), &mp3()]), // unknown flag
+        cat(&[&tag(4, 0x81, std::slice::from_ref(&hidden), 0), &mp3()]), // unknown flag and unsync
+        cat(&[&tag(3, 0x10, &[hidden], 0), &mp3()]),                     // no footer in v2.3
         cat(&[&tag(2, 0, &[], 4), &mp3()]),                              // ID3v2.2
     ];
     for f in cases {
@@ -234,7 +234,195 @@ fn unreadable_tags_pass_through_untouched() {
         assert_eq!(edit(&f, &Updates::new()).unwrap(), f);
         assert_eq!(edit(&f, &Updates::new().remove_c2pa()).unwrap(), f);
         assert!(edit(&f, &Updates::new().set_c2pa(c2pa_store_of_len(48))).is_err());
+        assert!(edit(&f, &Updates::new().set_xmp(b"<x/>".to_vec())).is_err());
     }
+}
+
+/// Inserts a zero after every `FF`, which `undo_unsync` takes out again.
+fn unsync(data: &[u8]) -> Vec<u8> {
+    data.iter()
+        .flat_map(|&b| if b == 0xff { vec![b, 0] } else { vec![b] })
+        .collect()
+}
+
+/// A frame with bytes that unsynchronisation changes.
+fn tricky(major: u8) -> Vec<u8> {
+    frame(major, b"TXXX", 0, b"\0k\0\xff\0\xff\xff\xe0\xff\0\0end\xff")
+}
+
+/// A v2.3 tag of `frames` with the unsynchronisation flag, and padding.
+fn unsynced_v3(frames: &[Vec<u8>]) -> Vec<u8> {
+    let mut body = unsync(&frames.concat());
+    body.extend_from_slice(&[0; 6]);
+    let mut v = b"ID3\x03\0\x80".to_vec();
+    v.extend_from_slice(&to_synchsafe(body.len() as u32));
+    v.extend_from_slice(&body);
+    v
+}
+
+/// A v2.4 tag of `frames` as the spec has it: every frame body unsynchronised,
+/// and its size that of the result.
+fn unsynced_v4(frames: &[(u8, Vec<u8>)], extra_flags: u8) -> Vec<u8> {
+    let body = frames
+        .iter()
+        .flat_map(|(flags, f)| frame(4, f[..4].try_into().unwrap(), *flags, &unsync(&f[10..])))
+        .collect::<Vec<_>>();
+    let mut v = b"ID3\x04\0".to_vec();
+    v.push(0x80 | extra_flags);
+    v.extend_from_slice(&to_synchsafe(body.len() as u32 + 4));
+    v.extend_from_slice(&body);
+    v.extend_from_slice(&[0; 4]);
+    v
+}
+
+fn assert_normalized(out: &[u8], major: u8, audio: &[u8]) {
+    assert_eq!(&out[..4], &[b'I', b'D', b'3', major]);
+    assert_eq!(
+        out[5] & 0xd0,
+        0,
+        "unsync, extended header and footer cleared"
+    );
+    assert_eq!(&out[audio_start(out)..], audio);
+}
+
+#[test]
+fn unsynchronised_v3_tag_is_normalized_on_write() {
+    let tricky = tricky(3);
+    let f = cat(&[&unsynced_v3(&[text(3), tricky.clone()]), &mp3()]);
+    assert_eq!(parse(&f).unwrap().items().count(), 0);
+
+    let store = c2pa_store_of_len(48);
+    let out = edit(&f, &Updates::new().set_c2pa(store.clone())).unwrap();
+    assert_normalized(&out, 3, &mp3());
+    assert_eq!(items(&out, ItemKind::C2pa), [store]);
+    assert!(out.windows(tricky.len()).any(|w| w == &tricky[..]));
+    let title = text(3);
+    assert!(out.windows(title.len()).any(|w| w == &title[..]));
+    // The zero padding is kept after the new frame.
+    assert!(out[..audio_start(&out)].ends_with(&[0; 6]));
+
+    // Normalized once, it writes as any tag.
+    let back = edit(&out, &Updates::new().remove_c2pa()).unwrap();
+    assert!(items(&back, ItemKind::C2pa).is_empty());
+    assert!(back.windows(tricky.len()).any(|w| w == &tricky[..]));
+}
+
+#[test]
+fn unsynchronised_v3_tag_replaces_and_removes_its_manifest() {
+    let old = geob(3, "application/c2pa", b"old\xff\0manifest");
+    let f = cat(&[
+        &unsynced_v3(&[old.clone(), tricky(3), xmp_frame(3, b"<a\xff/>")]),
+        &flac(),
+    ]);
+
+    let store = c2pa_store_of_len(48);
+    let out = edit(&f, &Updates::new().set_c2pa(store.clone())).unwrap();
+    assert_normalized(&out, 3, &flac());
+    assert_eq!(items(&out, ItemKind::C2pa), [store]);
+    assert_eq!(items(&out, ItemKind::Xmp), [b"<a\xff/>".to_vec()]);
+    assert_eq!(&out[10..14], b"GEOB"); // replaced in place
+
+    let out = edit(&f, &Updates::new().set_xmp(b"<b/>".to_vec())).unwrap();
+    assert_eq!(items(&out, ItemKind::Xmp), [b"<b/>".to_vec()]);
+    assert_eq!(items(&out, ItemKind::C2pa), [b"old\xff\0manifest".to_vec()]);
+
+    let out = edit(&f, &Updates::new().remove_c2pa().remove_xmp()).unwrap();
+    assert_normalized(&out, 3, &flac());
+    assert!(items(&out, ItemKind::C2pa).is_empty());
+    assert!(items(&out, ItemKind::Xmp).is_empty());
+    let tricky = tricky(3);
+    assert!(out.windows(tricky.len()).any(|w| w == &tricky[..]));
+
+    // Nothing to remove, nothing to write.
+    let plain = cat(&[&unsynced_v3(&[text(3), tricky.clone()]), &mp3()]);
+    assert_eq!(edit(&plain, &Updates::new().remove_c2pa()).unwrap(), plain);
+}
+
+#[test]
+fn unsynchronised_v4_tag_is_normalized_on_write() {
+    let tricky = tricky(4);
+    let old = geob(4, "application/c2pa", b"old\xff\0manifest");
+    // The title carries its own unsynchronisation bit as well.
+    let f = cat(&[
+        &unsynced_v4(&[(0, tricky.clone()), (0x02, text(4)), (0, old)], 0),
+        &flac(),
+    ]);
+    assert_eq!(parse(&f).unwrap().items().count(), 0);
+
+    let store = c2pa_store_of_len(48);
+    let out = edit(&f, &Updates::new().set_c2pa(store.clone())).unwrap();
+    assert_normalized(&out, 4, &flac());
+    assert_eq!(items(&out, ItemKind::C2pa), [store]);
+    assert!(out.windows(tricky.len()).any(|w| w == &tricky[..]));
+    let title = text(4);
+    assert!(out.windows(title.len()).any(|w| w == &title[..]));
+    assert!(!out.windows(b"old".len()).any(|w| w == b"old"));
+
+    let out = edit(&f, &Updates::new().set_xmp(b"<x\xff/>".to_vec())).unwrap();
+    assert_eq!(items(&out, ItemKind::Xmp), [b"<x\xff/>".to_vec()]);
+    assert_eq!(items(&out, ItemKind::C2pa), [b"old\xff\0manifest".to_vec()]);
+}
+
+#[test]
+fn v4_frame_unsynchronisation_bit_is_cleared_in_a_normalized_tag() {
+    // The tag flag is set but the frame bit is not: the frame is unsynchronised
+    // anyway, and the experimental bit is kept.
+    let f = cat(&[&unsynced_v4(&[(0, tricky(4))], 0x20), &mp3()]);
+    let out = edit(&f, &Updates::new().set_xmp(b"<x/>".to_vec())).unwrap();
+    assert_eq!(out[5], 0x20);
+    assert_eq!(&out[audio_start(&out)..], &mp3()[..]);
+    let tricky = tricky(4);
+    assert!(out.windows(tricky.len()).any(|w| w == &tricky[..]));
+}
+
+#[test]
+fn extended_header_is_dropped_on_write() {
+    let g = |major| geob(major, "application/c2pa", b"old");
+    let ext3 = [0, 0, 0, 6, 0x80, 0, 1, 2, 3, 4]; // size, flags (CRC), padding size
+    let ext4 = [0, 0, 0, 6, 1, 0]; // synchsafe size, one flag byte
+    for (major, ext) in [(3, &ext3[..]), (4, &ext4[..])] {
+        let frames = [text(major), g(major)].concat();
+        let body = [ext, &frames, &[0; 4]].concat();
+        let mut t = b"ID3".to_vec();
+        t.extend_from_slice(&[major, 0, 0x40]);
+        t.extend_from_slice(&to_synchsafe(body.len() as u32));
+        t.extend_from_slice(&body);
+        let f = cat(&[&t, &flac()]);
+
+        let store = c2pa_store_of_len(48);
+        let out = edit(&f, &Updates::new().set_c2pa(store.clone())).unwrap();
+        assert_normalized(&out, major, &flac());
+        assert_eq!(out[5], 0);
+        assert_eq!(&out[10..14], b"TIT2"); // the extended header is gone
+        assert_eq!(items(&out, ItemKind::C2pa), [store]);
+        assert!(!out.windows(3).any(|w| w == b"old"));
+
+        let out = edit(&f, &Updates::new().remove_c2pa()).unwrap();
+        assert!(items(&out, ItemKind::C2pa).is_empty());
+        assert_eq!(&out[10..14], b"TIT2");
+        assert_eq!(edit(&f, &Updates::new()).unwrap(), f);
+    }
+
+    // An extended header that does not fit is an error, not data loss.
+    let mut t = tag(4, 0x40, &[], 3);
+    t.extend_from_slice(&mp3());
+    assert!(edit(&t, &Updates::new().set_xmp(b"<x/>".to_vec())).is_err());
+}
+
+#[test]
+fn unsynchronised_tag_with_extended_header_and_experimental_bit() {
+    let frames = unsync(&[text(3), tricky(3)].concat());
+    let body = [&unsync(&[0, 0, 0, 6, 0, 0, 0, 0, 0, 0])[..], &frames].concat();
+    let mut t = b"ID3\x03\0\xe0".to_vec();
+    t.extend_from_slice(&to_synchsafe(body.len() as u32));
+    t.extend_from_slice(&body);
+    let f = cat(&[&t, &mp3()]);
+    let out = edit(&f, &Updates::new().set_c2pa(c2pa_store_of_len(48))).unwrap();
+    assert_eq!(out[5], 0x20);
+    assert_eq!(&out[audio_start(&out)..], &mp3()[..]);
+    assert_eq!(items(&out, ItemKind::C2pa), [c2pa_store_of_len(48)]);
+    let tricky = tricky(3);
+    assert!(out.windows(tricky.len()).any(|w| w == &tricky[..]));
 }
 
 #[test]

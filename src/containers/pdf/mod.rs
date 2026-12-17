@@ -172,11 +172,15 @@ impl ContainerHandler for PdfHandler {
         match encrypted {
             Some((cipher, decode)) => {
                 let plain = cipher.decrypt(&stored)?;
-                decode
-                    .map_or(TransferEncoding::Identity, Decode::transfer)
-                    .decode(plain)
+                match decode {
+                    Some(decode) => decode.decode(plain),
+                    None => Ok(plain),
+                }
             }
-            None => item.transfer().decode(stored),
+            None => match Decode::layers_of(item.transfer()) {
+                Some(layers) => Decode::inflate_layers(layers, stored),
+                None => item.transfer().decode(stored),
+            },
         }
     }
 
@@ -847,6 +851,11 @@ impl<'io> Parser<'io> {
             raw = cipher.decrypt(&raw)?;
         }
         if let Some(config) = decode {
+            if config.layers > 1 {
+                return Err(Error::UnsupportedFeature(
+                    "PDF structural stream with several filters",
+                ));
+            }
             let data = inflate(&raw, limit, expected)?;
             self.decoding_left -= data.len();
             config.undo_predictor(data)

@@ -103,8 +103,10 @@ async fn dictionary(parser: &mut Parser<'_>, value: Option<Value>) -> Result<Dic
     }
 }
 
-/// Reject forms a metadata edit could invalidate: XFA, and populated signature
-/// fields. (Ordinary unsigned AcroForms are fine.)
+/// Reject forms a metadata edit could invalidate: XFA, and a field tree that cannot
+/// be inspected. (Ordinary AcroForms, signed or not, are fine: an edit is a new
+/// revision, so the bytes a signature covers stay as they are. A certification
+/// signature is caught by the catalog's `/Perms`.)
 async fn check_form(parser: &mut Parser<'_>, value: Value) -> Result<()> {
     let form = parser.resolve(value).await?;
     if matches!(form, Value::Null) {
@@ -121,7 +123,7 @@ async fn check_form(parser: &mut Parser<'_>, value: Value) -> Result<()> {
     }
     let fields = required(&mut form, b"Fields")?;
     let mut remaining = MAX_OBJECTS;
-    check_fields(parser, fields, None, None, 0, &mut remaining).await
+    check_fields(parser, fields, None, 0, &mut remaining).await
 }
 
 /// Boxed because a field's kids are fields (the recursion is bounded by [`MAX_DEPTH`]).
@@ -129,7 +131,6 @@ fn check_fields<'a, 'io>(
     parser: &'a mut Parser<'io>,
     fields: Value,
     inherited_type: Option<Value>,
-    inherited_value: Option<Value>,
     depth: usize,
     remaining: &'a mut usize,
 ) -> BoxFuture<'a, Result<()>> {
@@ -164,22 +165,8 @@ fn check_fields<'a, 'io>(
             {
                 return Err(invalid("AcroForm FT must be a name"));
             }
-            let own_value = match field.remove(b"V".as_slice()) {
-                Some(value) => Some(parser.resolve(value).await?),
-                None => None,
-            };
-            let value = own_value.or_else(|| inherited_value.clone());
-            if field_type.as_ref().is_some_and(|t| t.is_name(b"Sig"))
-                && value
-                    .as_ref()
-                    .is_some_and(|value| !matches!(value, Value::Null))
-            {
-                return Err(unsupported(
-                    "PDF metadata writing does not support populated signature fields",
-                ));
-            }
             if let Some(kids) = field.remove(b"Kids".as_slice()) {
-                check_fields(parser, kids, field_type, value, depth + 1, remaining).await?;
+                check_fields(parser, kids, field_type, depth + 1, remaining).await?;
             }
         }
         Ok(())

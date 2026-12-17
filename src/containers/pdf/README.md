@@ -28,8 +28,12 @@ The `pdf` feature enables the `flate` feature (`flate2` with its pure-Rust backe
 no native zlib).
 FlateDecode and 8-bit single-component PNG predictors are supported; a
 compressed stream's item has the transfer encoding `TransferEncoding::Zlib`, with its
-predictor columns.
-Single `/Crypt` filters with absent or null `/DecodeParms`, or a parameter
+predictor columns. A metadata stream may repeat the filter (`[/FlateDecode
+/FlateDecode]`, at most eight layers, each without `/DecodeParms` or with null or empty
+ones, so no predictor). Its item has the transfer encoding `Unknown("FlateDecode*N")`
+for N layers, which `read_content`, `Structure::xmp` and `Structure::c2pa_store`
+decode layer by layer, each bounded to 64 MiB. Cross-reference and object streams
+must have a single filter. filters with absent or null `/DecodeParms`, or a parameter
 dictionary whose `/Name` is absent or `/Identity`, are supported as unencoded
 data (`TransferEncoding::Identity`). Named non-Identity crypt filters are
 rejected.
@@ -63,7 +67,8 @@ document. The walk back ends at a revision whose catalog lists no store, so
 `remove_c2pa` leaves a document with no store, and a store added after it starts
 again; the removed stores remain in the file as ordinary data.
 
-External metadata streams, other filter types/chains, and other predictor
+External metadata streams, other filter types and chains (other than repeated
+FlateDecode), and other predictor
 layouts remain unsupported. Recognized
 unsupported features return `Error::UnsupportedFeature`, not an empty metadata
 result. Page/content streams are neither decoded nor executed.
@@ -191,13 +196,15 @@ with an error does the same.
 ### Forms, Signatures, and Certification
 
 Metadata edits and in-place patches reject non-null catalog `/Perms`
-(permissions/certification), XFA forms, and populated signature fields.
-Ordinary unsigned AcroForms, including empty signature fields, are preserved.
+(permissions/certification) and XFA forms. An edit is a new revision that leaves
+every earlier byte as it was, so ordinary AcroForms are preserved, including
+populated (approval) signature fields: the bytes such a signature covers are
+unchanged, though a viewer may report that the document changed after signing.
 
-Field inspection follows `/Fields` and `/Kids`, including inherited `/FT`
-and `/V`, with at most 32 levels and 4,096 visited fields under the shared
+Field inspection follows `/Fields` and `/Kids`, including inherited `/FT`,
+with at most 32 levels and 4,096 visited fields under the shared
 parser budgets. Malformed or over-budget trees block editing, not metadata
-retrieval. This detects common signing structures; it is not signature validation.
+retrieval.
 
 ### Destination Files
 
