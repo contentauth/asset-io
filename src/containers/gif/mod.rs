@@ -294,14 +294,31 @@ async fn read_byte(r: &mut Reader<'_>, at: u64, total: u64) -> Result<u8> {
     r.u8().await
 }
 
-/// Where the sub-blocks starting at `at` end, after their terminator.
+/// How much of the stream a walk over sub-blocks reads at a time, as a JPEG scan does.
+const SCAN_WINDOW: usize = 256 * 1024;
+
+/// Where the sub-blocks starting at `at` end, after their terminator. Each sub-block
+/// is only a length byte and that many bytes, so the lengths are followed in place in
+/// a large window: a long image costs a read per window, not a seek and a read per
+/// sub-block.
 async fn skip_sub_blocks(r: &mut Reader<'_>, mut at: u64, total: u64) -> Result<u64> {
     loop {
-        let n = read_byte(r, at, total).await?;
-        at += 1 + u64::from(n);
-        if n == 0 {
-            return Ok(at);
+        if at >= total {
+            return Err(Error::invalid_segment(at, "GIF truncated"));
         }
+        r.seek(at);
+        let held = r.peek_with(1, SCAN_WINDOW).await?;
+        let held = &held[..held.len().min((total - at) as usize)];
+        let mut i = 0;
+        while i < held.len() {
+            let n = held[i];
+            i += 1 + usize::from(n);
+            if n == 0 {
+                return Ok(at + i as u64);
+            }
+        }
+        // The last sub-block runs past the window, or ends with it.
+        at += i as u64;
     }
 }
 

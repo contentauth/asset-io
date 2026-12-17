@@ -338,3 +338,51 @@ fn box_hash_of_c2pa_rs_sample_matches_its_box_map() {
     assert_eq!(boxes[boxes.len() / 2], ("2C".into(), 368494 + c2pa, 778));
     assert_eq!(boxes[275], ("3B".into(), out.len() as u64 - 1, 1));
 }
+
+// ── Long images ──────────────────────────────────────────────────────────────
+
+/// An image whose data is sub-blocks of varied sizes (a few of them a full 255),
+/// adding up to about `size` bytes.
+fn long_image(size: usize) -> Vec<u8> {
+    let mut v = vec![IMAGE, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2];
+    let mut state = 0x2545_f491u32;
+    while v.len() < size {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let n = match state >> 28 {
+            0..=5 => 255,
+            _ => 1 + (state >> 8) as usize % 255,
+        };
+        v.push(n as u8);
+        v.extend((0..n).map(|i| (i as u32 ^ state) as u8));
+    }
+    v.push(0);
+    v
+}
+
+#[test]
+fn an_image_longer_than_a_scan_window_is_walked_in_full() {
+    let long = long_image(700 * 1024);
+    let store = c2pa_store_of_len(300);
+    let bytes = gif(
+        b"GIF89a",
+        &[long, block(ItemKind::C2pa, &store), long_image(1024)],
+    );
+    // The block after the image is found only if the walk ended exactly at the
+    // image's terminator, however the sub-blocks fall across windows.
+    assert_eq!(items(&bytes, ItemKind::C2pa), std::slice::from_ref(&store));
+    Conformance::new(handler())
+        .c2pa(Some(c2pa_store_of_len(600)))
+        .check("long image", &bytes);
+}
+
+#[test]
+fn truncating_a_long_image_anywhere_is_an_error() {
+    let bytes = gif(b"GIF89a", &[long_image(600 * 1024)]);
+    // Every cut near a window boundary, and a sample of the rest.
+    let boundary = SCREEN_END + 256 * 1024;
+    let cuts = (boundary - 300..boundary + 300).chain((0..bytes.len()).step_by(9_973));
+    for cut in cuts {
+        assert!(parse(&bytes[..cut]).is_err(), "cut at {cut} parsed");
+    }
+    assert!(parse(&bytes).is_ok());
+}
