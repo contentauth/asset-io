@@ -3,6 +3,25 @@
 The BMFF handler reads and writes ISO Base Media File Format streams, including
 MP4, HEIF, AVIF, and fragmented media.
 
+## Sample tables
+
+`sample_tables(&structure, &mut src)` reads the `tkhd`, `stsc`, `stco` or `co64`,
+and `stsz` tables of tracks under `moov`. `sample_tables_async` provides the same
+operation through `Io`. Tracks retain file order and can be looked up by track id.
+Sample and chunk numbers start at 1; `Track::sample_range` returns a byte range
+without reading the media, and `Track::chunk_ranges(max_chunks)` bounds the
+number of chunk ranges returned.
+
+Incomplete tracks are skipped. Duplicate tables or track ids, unsupported table
+versions, invalid sample-to-chunk runs, and inconsistent sample counts return
+errors. Table allocations share the crate's `MAX_SEGMENT_SIZE` budget, and range
+lookups reject samples extending past EOF. Compact `stz2` tables and samples
+described only by fragment `trun` boxes are not read by this API.
+
+`merkle_box(payload)` returns the complete C2PA Merkle UUID box using the same
+framing as `BmffUpdates::set_merkle`, for callers sizing proof boxes before
+hashing media.
+
 ## Fragmented ISO BMFF
 
 The handler supports both a single file containing initialization boxes and

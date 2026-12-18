@@ -100,10 +100,12 @@
 
 mod fragments;
 mod heif_items;
+mod samples;
 
 use std::{borrow::Cow, io::SeekFrom, sync::Arc};
 
 pub use fragments::{fragment_layout, Fragment, FragmentLayout};
+pub use samples::{sample_tables, sample_tables_async, SampleTables, Track};
 
 use crate::{
     container_api,
@@ -323,20 +325,11 @@ impl ContainerHandler for BmffHandler {
     }
 
     fn compose(&self, kind: ItemKind, data: &[u8]) -> Result<Vec<u8>> {
-        let op = match kind {
+        framed(match kind {
             ItemKind::C2pa => new_c2pa(data)?,
             ItemKind::Xmp => new_xmp(data)?,
             _ => return Err(Error::UnsupportedFormat),
-        };
-        let Op::New {
-            header, payload, ..
-        } = op
-        else {
-            return Err(Error::UnsupportedFormat);
-        };
-        let mut out = header;
-        out.extend_from_slice(&payload);
-        Ok(out)
+        })
     }
 
     fn read_xmp_async<'f>(
@@ -363,6 +356,26 @@ impl ContainerHandler for BmffHandler {
             walk(&mut io, 0, total, f).await
         })
     }
+}
+
+/// The whole box a new item is written as: its header and payload.
+fn framed(op: Op<'_>) -> Result<Vec<u8>> {
+    let Op::New {
+        header, payload, ..
+    } = op
+    else {
+        return Err(Error::UnsupportedFormat);
+    };
+    let mut out = header;
+    out.extend_from_slice(&payload);
+    Ok(out)
+}
+
+/// The `merkle` box [`BmffUpdates::set_merkle`] writes for `payload`: the whole C2PA
+/// `uuid` box, for a caller that builds the box itself, such as one that sizes proof
+/// boxes before any media is hashed.
+pub fn merkle_box(payload: &[u8]) -> Result<Vec<u8>> {
+    framed(new_merkle(payload)?)
 }
 
 /// Parse the top-level boxes of a BMFF file into a validated structure.
