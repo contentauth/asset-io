@@ -37,4 +37,14 @@ fuzz_target!(|data: &[u8]| {
     }
     // Hierarchical traversal.
     let _ = structure.walk(&mut src, |_| Ok(()));
+    if structure.container_id() == asset_io::containers::bmff::ID {
+        if let Ok(tables) = asset_io::containers::bmff::sample_tables(&structure, &mut src) {
+            for track in tables.tracks() {
+                for sample in [0, 1, track.sample_count(), u32::MAX] {
+                    let _ = track.sample_range(sample);
+                }
+                let _ = track.chunk_ranges(4096);
+            }
+        }
+    }
 });

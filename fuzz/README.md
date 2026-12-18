@@ -28,6 +28,7 @@ This is the most important target as it exercises the attack surface of untruste
 - XMP/JUMBF location detection
 - Thumbnail extraction
 - Metadata access
+- BMFF sample-table parsing and bounded sample/chunk range lookups
 
 **Corpus location:** `fuzz/corpus/fuzz_parse/`
 
@@ -77,6 +78,13 @@ cargo +nightly fuzz run fuzz_parse fuzz/corpus/fuzz_parse/sample1.png
 ## Adding Corpus Seeds
 
 Good corpus seeds help fuzzing find issues faster:
+
+The BMFF sample-table seeds cover `stco`, `co64`, duplicate runs and zero-sample
+runs. Regenerate them with:
+
+```bash
+cargo test --features bmff --test bmff_samples regenerate_bmff_sample_fuzz_seeds -- --ignored
+```
 
 The committed ZIP seeds cover ZIP32/ZIP64, compressed members, directory
 entries, signed/unsigned data descriptors, manifest embedding, overlaps and

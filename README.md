@@ -95,7 +95,7 @@ Each feature enables one built-in handler that reads and updates metadata.
 |---------|---------|-----------|-------|
 | `jpeg` | JPEG, MPO | Box | Multi-Picture Format and Ultra HDR images; JPEG XT JUMBF |
 | `png` | PNG | Box | |
-| `bmff` | MP4, MOV, M4A, M4V, HEIF, HEIC, AVIF | BMFF | Rewrites chunk offsets; merkle boxes |
+| `bmff` | MP4, MOV, M4A, M4V, HEIF, HEIC, AVIF, DASH media segments | BMFF | [Fragment geometry and streaming offset/index rewrites](src/containers/bmff/README.md); merkle boxes |
 | `riff` | WebP, WAV, AVI | Box | |
 | `tiff` | TIFF, BigTIFF, DNG; ARW and NEF read-only | Data | [Append-only IFD updates](https://github.com/contentauth/asset-io/blob/main/src/containers/tiff/README.md) |
 | `gif` | GIF | Box | [Application extensions](https://github.com/contentauth/asset-io/blob/main/src/containers/gif/mod.rs) |
