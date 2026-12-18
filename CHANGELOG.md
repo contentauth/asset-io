@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/contentauth/asset-io/compare/v0.9.0...v0.10.0) - 2026-12-18
+
+### Added
+
+- *(bmff)* support fragmented media and timed sample tables ([#71](https://github.com/contentauth/asset-io/pull/71))
+- expand ID3 and PDF metadata support ([#66](https://github.com/contentauth/asset-io/pull/66))
+- share an Asset's structure and add XMP, range and whole-asset read tasks ([#64](https://github.com/contentauth/asset-io/pull/64))
+
+### Performance
+
+- *(gif)* follow sub-block lengths in a large window ([#70](https://github.com/contentauth/asset-io/pull/70))
+- *(svg)* resolve namespaces only where the scan needs them ([#69](https://github.com/contentauth/asset-io/pull/69))
+
 ## [0.9.0](https://github.com/contentauth/asset-io/compare/v0.8.1...v0.9.0) - 2026-12-15
 
 ### Added
