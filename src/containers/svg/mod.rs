@@ -48,8 +48,8 @@ use std::{borrow::Cow, sync::Arc};
 
 use quick_xml::{
     events::{BytesStart, Event},
-    name::ResolveResult,
-    NsReader, Reader,
+    name::QName,
+    Reader,
 };
 
 use crate::{
@@ -198,27 +198,94 @@ enum Ns {
     Other,
 }
 
-fn ns_of(bound: &ResolveResult<'_>) -> Ns {
-    match bound {
-        ResolveResult::Bound(n) if n.as_ref() == SVG_NS => Ns::Svg,
-        ResolveResult::Bound(n) if n.as_ref() == C2PA_NS => Ns::C2pa,
-        _ => Ns::Other,
+/// The `xmlns` declarations on one start tag.
+///
+/// Only the elements that can be the root, its `<metadata>` or the manifest need their
+/// namespace, and only they can bind a prefix that one of those uses. Every other
+/// element is skipped by its local name, so its attributes are never read. That is
+/// most of a large document, and resolving every element's namespace, as a
+/// namespace-aware reader does, took several times as long as parsing it.
+#[derive(Default)]
+struct Decls {
+    /// `xmlns="..."`; an empty value declares that there is no default namespace.
+    default: Option<Vec<u8>>,
+    /// `xmlns:prefix="..."`, as (prefix, namespace).
+    prefixed: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl Decls {
+    fn of(e: &BytesStart<'_>) -> Self {
+        let mut decls = Decls::default();
+        // A malformed attribute ends the list; the element is still well formed
+        // as far as the reader is concerned, and just binds nothing more.
+        for attr in e.attributes().with_checks(false).flatten() {
+            let key = attr.key.as_ref();
+            if key == b"xmlns" {
+                decls.default = Some(attr.value.to_vec());
+            } else if let Some(prefix) = key.strip_prefix(b"xmlns:") {
+                decls.prefixed.push((prefix.to_vec(), attr.value.to_vec()));
+            }
+        }
+        decls
+    }
+
+    fn namespace_of(&self, name: QName<'_>) -> Option<&[u8]> {
+        match name.prefix() {
+            Some(prefix) => self
+                .prefixed
+                .iter()
+                .rev()
+                .find(|(p, _)| p.as_slice() == prefix.as_ref())
+                .map(|(_, ns)| ns.as_slice()),
+            None => self.default.as_deref(),
+        }
+    }
+}
+
+/// The declarations in force on the root element and on its `<metadata>`, the only
+/// elements whose scope the root, `<metadata>` and manifest can inherit.
+#[derive(Default)]
+struct Scopes([Decls; 2]);
+
+impl Scopes {
+    /// The namespace of `e` at `depth`: its own declarations, then each enclosing
+    /// element's, innermost first.
+    fn ns_of(&self, depth: usize, e: &BytesStart<'_>) -> Ns {
+        let own = Decls::of(e);
+        let ns = std::iter::once(&own)
+            .chain(self.0[..depth.min(2)].iter().rev())
+            .find_map(|decls| decls.namespace_of(e.name()));
+        match ns {
+            Some(SVG_NS) => Ns::Svg,
+            Some(C2PA_NS) => Ns::C2pa,
+            _ => Ns::Other,
+        }
     }
 }
 
 /// Whether `e` is the element called `local` in `want`. As for c2pa-rs, a name
-/// written as `raw` counts too, whatever it is bound to.
-fn named(e: &BytesStart<'_>, ns: Ns, want: Ns, local: &[u8], raw: &[u8]) -> bool {
-    (ns == want && e.local_name().as_ref() == local) || e.name().as_ref() == raw
+/// written as `raw` counts too, whatever it is bound to. The namespace is looked up
+/// only when the local name could match.
+fn named(
+    e: &BytesStart<'_>,
+    depth: usize,
+    scopes: &Scopes,
+    want: Ns,
+    local: &[u8],
+    raw: &[u8],
+) -> bool {
+    e.name().as_ref() == raw || (e.local_name().as_ref() == local && scopes.ns_of(depth, e) == want)
 }
 
-fn kind_at(depth: usize, path: &[Kind; 3], e: &BytesStart<'_>, ns: Ns) -> Kind {
+fn kind_at(depth: usize, path: &[Kind; 3], e: &BytesStart<'_>, scopes: &Scopes) -> Kind {
     match depth {
-        0 if named(e, ns, Ns::Svg, b"svg", b"svg") => Kind::Svg,
-        1 if path[0] == Kind::Svg && named(e, ns, Ns::Svg, b"metadata", b"metadata") => {
+        0 if named(e, 0, scopes, Ns::Svg, b"svg", b"svg") => Kind::Svg,
+        1 if path[0] == Kind::Svg && named(e, 1, scopes, Ns::Svg, b"metadata", b"metadata") => {
             Kind::Metadata
         }
-        2 if path[1] == Kind::Metadata && named(e, ns, Ns::C2pa, b"manifest", b"c2pa:manifest") => {
+        2 if path[1] == Kind::Metadata
+            && named(e, 2, scopes, Ns::C2pa, b"manifest", b"c2pa:manifest") =>
+        {
             Kind::Manifest
         }
         _ => Kind::Other,
@@ -230,10 +297,11 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 }
 
 async fn scan(io: Io) -> Result<Scan> {
-    let mut reader = NsReader::from_reader(tokio::io::BufReader::new(io.into_tokio_reader()));
+    let mut reader = Reader::from_reader(tokio::io::BufReader::new(io.into_tokio_reader()));
     let mut buf = Vec::new();
     let mut depth = 0usize;
     let mut path = [Kind::Other; 3];
+    let mut scopes = Scopes::default();
     let mut root_end = None;
     let mut metadata_end = None;
     let mut manifests: Vec<Element> = Vec::new();
@@ -248,11 +316,10 @@ async fn scan(io: Io) -> Result<Scan> {
 
     loop {
         let before = reader.buffer_position();
-        let (bound, event) = reader
-            .read_resolved_event_into_async(&mut buf)
+        let event = reader
+            .read_event_into_async(&mut buf)
             .await
             .map_err(xml_error)?;
-        let ns = ns_of(&bound);
         let after = reader.buffer_position();
         match event {
             Event::Start(e) => {
@@ -260,7 +327,7 @@ async fn scan(io: Io) -> Result<Scan> {
                 let kind = if depth == 0 && !first_root {
                     Kind::Other
                 } else {
-                    kind_at(depth, &path, &e, ns)
+                    kind_at(depth, &path, &e, &scopes)
                 };
                 if first_root {
                     if kind != Kind::Svg {
@@ -280,18 +347,21 @@ async fn scan(io: Io) -> Result<Scan> {
                 if let Some(slot) = path.get_mut(depth) {
                     *slot = kind;
                 }
+                if matches!(kind, Kind::Svg | Kind::Metadata) {
+                    scopes.0[depth] = Decls::of(&e);
+                }
                 depth += 1;
             }
             Event::Empty(e) => {
                 let first_root = depth == 0 && root_end.is_none();
                 if first_root {
-                    if kind_at(0, &path, &e, ns) != Kind::Svg {
+                    if kind_at(0, &path, &e, &scopes) != Kind::Svg {
                         return Err(Error::InvalidFormat(
                             "SVG: the root element is not svg".into(),
                         ));
                     }
                     root_end = Some(after);
-                } else if kind_at(depth, &path, &e, ns) == Kind::Manifest {
+                } else if kind_at(depth, &path, &e, &scopes) == Kind::Manifest {
                     manifests.push(Element {
                         start: before,
                         header: after - before,
@@ -836,6 +906,81 @@ mod tests {
         parsed(svg)
             .c2pa_store(&mut Cursor::new(svg.as_bytes()))
             .unwrap()
+    }
+
+    #[test]
+    fn namespaces_resolve_through_the_declarations_in_scope() {
+        const C2PA: &str = "http://c2pa.org/manifest";
+        let found = |svg: &str| store(svg).as_deref() == Some(b"ABC".as_slice());
+        let doc = |root: &str, metadata: &str, manifest: &str, tail: &str| {
+            format!(
+                r#"<svg xmlns="{NS}"{root}>{tail}<metadata{metadata}><{manifest}>QUJD</{}></metadata></svg>"#,
+                manifest.split(' ').next().unwrap()
+            )
+        };
+
+        // Declared on the root, the metadata, or the manifest itself, under any prefix.
+        assert!(found(&doc(
+            &format!(r#" xmlns:m="{C2PA}""#),
+            "",
+            "m:manifest",
+            ""
+        )));
+        assert!(found(&doc(
+            "",
+            &format!(r#" xmlns:m="{C2PA}""#),
+            "m:manifest",
+            ""
+        )));
+        assert!(found(&doc(
+            "",
+            "",
+            &format!(r#"m:manifest xmlns:m="{C2PA}""#),
+            ""
+        )));
+        assert!(found(&format!(
+            r#"<svg xmlns="{NS}"><metadata><manifest xmlns="{C2PA}">QUJD</manifest></metadata></svg>"#
+        )));
+        // A prefixed root and metadata, and an svg namespace declared on the metadata.
+        assert!(found(&format!(
+            r#"<s:svg xmlns:s="{NS}" xmlns:c="{C2PA}"><s:metadata><c:manifest>QUJD</c:manifest></s:metadata></s:svg>"#
+        )));
+        assert!(found(&format!(
+            r#"<svg xmlns="{NS}" xmlns:c="{C2PA}"><s:metadata xmlns:s="{NS}"><c:manifest>QUJD</c:manifest></s:metadata></svg>"#
+        )));
+
+        // A prefix bound to another namespace is not a manifest, and neither is a
+        // manifest in the wrong place.
+        assert!(!found(&doc(
+            "",
+            "",
+            r#"x:manifest xmlns:x="urn:other""#,
+            ""
+        )));
+        assert!(!found(&format!(
+            r#"<svg xmlns="{NS}"><o:metadata xmlns:o="urn:other"><manifest xmlns="{C2PA}">QUJD</manifest></o:metadata></svg>"#
+        )));
+
+        // The innermost declaration wins.
+        assert!(!found(&format!(
+            r#"<svg xmlns="{NS}" xmlns:c="{C2PA}"><metadata xmlns:c="urn:other"><c:manifest>QUJD</c:manifest></metadata></svg>"#
+        )));
+        assert!(found(&format!(
+            r#"<svg xmlns="{NS}" xmlns:c="urn:other"><metadata xmlns:c="{C2PA}"><c:manifest>QUJD</c:manifest></metadata></svg>"#
+        )));
+        // An empty default namespace removes the inherited one.
+        assert!(!found(&format!(
+            r#"<s:svg xmlns:s="{NS}" xmlns="{C2PA}"><s:metadata xmlns=""><manifest>QUJD</manifest></s:metadata></s:svg>"#
+        )));
+
+        // A declaration in an element that is not an ancestor does not leak.
+        let sibling = r#"<g xmlns:c="urn:other" xmlns="urn:other"><c:g/></g>"#;
+        assert!(found(&doc(
+            &format!(r#" xmlns:c="{C2PA}""#),
+            "",
+            "c:manifest",
+            sibling
+        )));
     }
 
     #[test]
