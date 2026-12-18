@@ -312,6 +312,14 @@ impl Reader<'_> {
         self.io.total.saturating_sub(self.pos)
     }
 
+    /// The bytes from the position to the end of the window, at least `min` of them,
+    /// without moving. Reading `window` bytes at a time when it must read suits a scan
+    /// that goes on from here, as [`Io::fetch_with`] does.
+    #[cfg(feature = "gif")]
+    pub(crate) async fn peek_with(&mut self, min: usize, window: usize) -> Result<&[u8]> {
+        self.io.fetch_with(self.pos, min, window).await
+    }
+
     /// The next `n` bytes, borrowed from the window, and move past them.
     pub async fn take(&mut self, n: usize) -> Result<&[u8]> {
         let at = self.pos;
