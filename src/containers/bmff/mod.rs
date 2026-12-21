@@ -1866,14 +1866,13 @@ async fn plan<'a>(
     Ok((ops, boxes, map))
 }
 
-/// A box whose size field is 0 runs to the end of the file, so only the last box of
-/// the source can be one. If the write puts anything after it, it needs a size of
-/// its own, or it would swallow what follows. Returns that box and its size.
+/// A final open-ended or truncated media box would swallow appended boxes unless
+/// its declared size is changed to the bytes actually copied.
 async fn open_ended_box(
     src: &Structure,
     io: &mut Io,
     ops: &[Op<'_>],
-) -> Result<Option<(SegmentId, u32)>> {
+) -> Result<Option<(SegmentId, Vec<u8>)>> {
     let Some(last) = src.segments().len().checked_sub(1) else {
         return Ok(None);
     };
@@ -1885,23 +1884,37 @@ async fn open_ended_box(
     }
     let id = SegmentId::from_index(last)?;
     let seg = src.segment(id)?;
-    let mut size = [0u8; 4];
-    io.read_at(seg.header().offset(), &mut size).await?;
-    if size != [0; 4] {
+    let mut header = [0u8; 8];
+    io.read_at(seg.header().offset(), &mut header).await?;
+    let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let declared = if size32 == 1 {
+        let mut extended = [0; 8];
+        io.read_at(seg.header().offset() + 8, &mut extended).await?;
+        u64::from_be_bytes(extended)
+    } else {
+        u64::from(size32)
+    };
+    if declared != 0 && declared <= seg.range().len() {
         return Ok(None);
+    }
+    if size32 == 1 {
+        let mut prefix = header.to_vec();
+        prefix.extend_from_slice(&seg.range().len().to_be_bytes());
+        return Ok(Some((id, prefix)));
     }
     let size = u32::try_from(seg.range().len()).map_err(|_| Error::LimitExceeded {
         what: "size of a box that no longer runs to the end of the file",
         limit: u32::MAX as u64,
     })?;
-    Ok(Some((id, size)))
+    Ok(Some((id, size.to_be_bytes().to_vec())))
 }
 
 /// The header of `seg` with `size` as its size field.
-fn put_size(b: &mut PlanBuilder<'_, '_>, id: SegmentId, seg: &Segment, size: u32) -> Result<()> {
+fn put_size(b: &mut PlanBuilder<'_, '_>, id: SegmentId, seg: &Segment, size: &[u8]) -> Result<()> {
     let header = seg.header();
-    b.put(id, Role::Header, size.to_be_bytes().to_vec());
-    b.copy(id, Role::Header, header.sub(4, header.len() - 4)?);
+    b.put(id, Role::Header, size.to_vec());
+    let len = size.len() as u64;
+    b.copy(id, Role::Header, header.sub(len, header.len() - len)?);
     Ok(())
 }
 
@@ -1930,7 +1943,7 @@ async fn assemble<'a>(
         let (id, item) = match op {
             Op::Copy(sid) => {
                 let s = src.segment(sid)?;
-                let id = match open_ended.filter(|(open, _)| *open == sid) {
+                let id = match open_ended.as_ref().filter(|(open, _)| *open == sid) {
                     Some((_, size)) => {
                         let id = b.shape_like(sid)?;
                         put_size(&mut b, id, s, size)?;
@@ -1947,7 +1960,7 @@ async fn assemble<'a>(
                 if with_steps {
                     let mut patches = collect_patches(io, src, seg, &map).await?;
                     for (role, range) in seg.regions() {
-                        match open_ended.filter(|(open, _)| *open == sid) {
+                        match open_ended.as_ref().filter(|(open, _)| *open == sid) {
                             Some((_, size)) if role == Role::Header => {
                                 put_size(&mut b, id, seg, size)?
                             }
@@ -1980,8 +1993,8 @@ async fn assemble<'a>(
                         ));
                     }
                     h[at..at + to.len()].copy_from_slice(to.as_bytes());
-                    if let Some((_, size)) = open_ended.filter(|(open, _)| *open == sid) {
-                        h[..4].copy_from_slice(&size.to_be_bytes());
+                    if let Some((_, size)) = open_ended.as_ref().filter(|(open, _)| *open == sid) {
+                        h[..size.len()].copy_from_slice(size);
                     }
                     b.put(id, Role::Header, h);
                     b.copy(id, Role::Payload, seg.payload());
@@ -2581,6 +2594,37 @@ mod tests {
         let manifest_first = rewrite(&f, &Updates::new().set_c2pa(b"STORE".to_vec())).unwrap();
         let at = ftyp().len() + manifest_first.len() - f.len();
         assert_eq!(be32(&manifest_first, at as u64), 0);
+    }
+
+    #[test]
+    fn a_truncated_mdat_is_sized_before_appending_metadata() {
+        for extended in [false, true] {
+            let mut mdat = if extended {
+                [
+                    1u32.to_be_bytes().as_slice(),
+                    b"mdat",
+                    &4096u64.to_be_bytes(),
+                    b"MEDIA",
+                ]
+                .concat()
+            } else {
+                let mut mdat = boxed(b"mdat", b"MEDIA");
+                mdat[..4].copy_from_slice(&4096u32.to_be_bytes());
+                mdat
+            };
+            let original = file(&[ftyp(), mdat.clone()]);
+            assert_eq!(rewrite(&original, &Updates::new()).unwrap(), original);
+            let output =
+                rewrite(&original, &Updates::new().set_merkle(vec![vec![0u8; 8]; 2])).unwrap();
+            let len = mdat.len();
+            if extended {
+                mdat[8..16].copy_from_slice(&(len as u64).to_be_bytes());
+            } else {
+                mdat[..4].copy_from_slice(&(len as u32).to_be_bytes());
+            }
+            assert_eq!(&output[ftyp().len()..][..mdat.len()], mdat);
+            assert_eq!(parse(&mut Cursor::new(output)).unwrap().segments().len(), 4);
+        }
     }
 
     #[test]

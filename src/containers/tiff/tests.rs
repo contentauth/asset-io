@@ -466,6 +466,9 @@ fn raw_aliases_and_signature_fallback_are_read_only() {
         registry.detect(&bytes).unwrap(),
         registry.handler("arw").unwrap()
     ));
+    crate::testing::Conformance::new(registry.detect(&bytes).unwrap().clone())
+        .try_check("read-only TIFF", &bytes)
+        .unwrap();
 
     let mut detected_source = Cursor::new(bytes.clone());
     let detected = Structure::parse(&registry, &mut detected_source, None).unwrap();

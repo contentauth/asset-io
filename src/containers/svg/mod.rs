@@ -431,6 +431,9 @@ struct Root {
     /// Where to insert an attribute: just before the `>`.
     attr_at: u64,
     has_c2pa_ns: bool,
+    /// With the declaration inserted, it is read back as itself: a quote left open
+    /// in the attributes could otherwise pair with its quotes.
+    declaration_fits: bool,
     /// The prefix the root element is written with, `ns0` in `<ns0:svg>`.
     prefix: Option<String>,
     self_closing: bool,
@@ -454,12 +457,37 @@ fn root_info(header: &[u8]) -> Result<Root> {
             .name()
             .prefix()
             .map(|p| String::from_utf8_lossy(p.into_inner()).into_owned());
+        let attr_at = (header.len() as u64).saturating_sub(1);
         return Ok(Root {
-            attr_at: (header.len() as u64).saturating_sub(1),
+            attr_at,
             has_c2pa_ns,
+            declaration_fits: declaration_fits(header, attr_at as usize),
             prefix,
             self_closing,
         });
+    }
+}
+
+/// Whether the declaration, inserted at `at` in the first element of `header`, is
+/// read back as itself. A quote left open in the attributes would instead pair
+/// with the declaration's own, swallowing it and rebinding the prefix before it.
+fn declaration_fits(header: &[u8], at: usize) -> bool {
+    let mut probe = Vec::with_capacity(header.len() + NS_DECL.len());
+    probe.extend_from_slice(&header[..at]);
+    probe.extend_from_slice(NS_DECL);
+    probe.extend_from_slice(&header[at..]);
+    let mut reader = Reader::from_reader(probe.as_slice());
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e) | Event::Empty(e)) => {
+                return Decls::of(&e)
+                    .prefixed
+                    .last()
+                    .is_some_and(|(p, ns)| p == b"c2pa" && ns == C2PA_NS)
+            }
+            Ok(Event::Eof) | Err(_) => return false,
+            Ok(_) => {}
+        }
     }
 }
 
@@ -701,6 +729,12 @@ async fn plan<'a>(src: &Structure, io: &mut Io, updates: &'a Updates) -> Result<
     // manifest is written and it is not there.
     let end = first.range().len();
     match root.as_ref().filter(|r| sets_manifest && !r.has_c2pa_ns) {
+        Some(r) if !r.declaration_fits => {
+            return Err(Error::InvalidFormat(
+                "SVG: the namespace cannot be declared on a root element with unbalanced quotes"
+                    .into(),
+            ));
+        }
         Some(r) => {
             run.push(Piece::Copy(ByteRange::new(0, r.attr_at)?));
             run.push(Piece::Put(Cow::Borrowed(NS_DECL)));
@@ -1107,6 +1141,21 @@ mod tests {
         );
         assert_eq!(out, want);
         assert_eq!(store(&out).unwrap(), j);
+    }
+
+    #[test]
+    fn a_root_with_an_open_quote_is_not_given_a_namespace_declaration() {
+        // Found by fuzzing: the quoted junk hides a `"` from the end of the tag, but
+        // the attributes see it open after `xmlns:ns0=`. The declaration's own
+        // quote would close it, rebinding `ns0` and swallowing the declaration.
+        let svg = format!(r#"<ns0:svg xmlns:ns0="{NS}"'x xmlns:ns0="'>"#);
+        parsed(&svg);
+        assert!(matches!(
+            rewrite(&svg, &Updates::new().set_c2pa(c2pa_store_of_len(48))),
+            Err(Error::InvalidFormat(_))
+        ));
+        // Without a manifest, the root is not touched.
+        assert_eq!(rewrite(&svg, &Updates::new()).unwrap(), svg);
     }
 
     #[test]

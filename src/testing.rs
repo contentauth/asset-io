@@ -267,7 +267,7 @@ impl Conformance {
 
         // A handler that cannot write has only the parse to check.
         match s.write_plan(&mut Cursor::new(sample), &Updates::new()) {
-            Err(Error::UnsupportedFormat) => return Ok(()),
+            Err(Error::UnsupportedFormat | Error::UnsupportedFeature(_)) => return Ok(()),
             Err(e) => return Err(format!("cannot plan a write that changes nothing: {e}")),
             Ok(_) => {}
         }
