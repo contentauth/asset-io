@@ -13,7 +13,15 @@ This directory contains fuzzing infrastructure for `asset-io` using `cargo-fuzz`
 
 # Run all fuzzers for 2 minutes each
 ./fuzz.sh all 120
+
+# Anything after the duration goes to libFuzzer
+./fuzz.sh parse 300 -max_len=4194304 -print_final_stats=1
 ```
+
+`fuzz.sh` starts each corpus from `fuzz/seeds/` and `tests/fixtures/`, keeping what
+earlier runs found, and runs with a 15 second timeout and a 2 GiB RSS limit. With
+`all`, a failing target does not stop the others; the script exits non-zero if any
+failed. `make fuzz-regress` replays the saved artifacts against the current code.
 
 ## Fuzz Targets
 
@@ -56,6 +64,22 @@ Tests XMP parsing and modification logic.
 
 **Corpus location:** `fuzz/corpus/fuzz_xmp/`
 
+### `fuzz_mpf` - Multi-Picture Format Index
+The fuzzer's bytes become the MPF index of an otherwise valid two-image JPEG.
+Parsing and copying must always work; an edit may be refused, but one that is
+accepted must write a file that parses to the structure `write` reported.
+
+**Corpus location:** `fuzz/corpus/fuzz_mpf/`
+
+### `fuzz_conform` - Handler Promises
+Whatever parses must keep the promises every handler makes: the structure tiles
+the stream, a write that changes nothing is byte-identical, plan, write and
+stepper agree, the sink sees every byte once, and what was set reads back.
+Content-detected TIFF is checked with the writable handler, as the read-only one
+refuses every write by design.
+
+**Corpus location:** `fuzz/corpus/fuzz_conform/`
+
 ## Manual Usage
 
 ```bash
@@ -94,6 +118,15 @@ missing ZIP64 fields. Regenerate them with:
 cargo test --features zip --lib regenerate_zip_fuzz_seeds -- --ignored
 ```
 
+The BMFF fragment seeds cover initialization and media segments, `styp`, `sidx`
+(versions 0 and 1), `mfra`/`tfra` and absolute `tfhd`/`saio` offsets. The C2PA
+sidecar seeds are an empty and a populated store. Regenerate them with:
+
+```bash
+cargo test --features bmff --test bmff_fragments regenerate_bmff_fragment_fuzz_seeds -- --ignored
+cargo test --features c2pa --test c2pa_sidecar regenerate_c2pa_sidecar_fuzz_seeds -- --ignored
+```
+
 ```bash
 # Add JPEG files
 cp my_test.jpg fuzz/corpus/fuzz_parse/
@@ -115,6 +148,8 @@ When fuzzing finds an issue, artifacts are saved to:
 - `fuzz/artifacts/fuzz_parse/` - Parse crashes
 - `fuzz/artifacts/fuzz_write/` - Write crashes  
 - `fuzz/artifacts/fuzz_xmp/` - XMP crashes
+- `fuzz/artifacts/fuzz_mpf/` - MPF crashes
+- `fuzz/artifacts/fuzz_conform/` - Conformance failures
 
 To reproduce a crash:
 
@@ -174,8 +209,20 @@ With our current hardening:
 
 ## Current Status
 
-- **Last Run:** Not yet run
-- **Coverage:** TBD
+- **Last Run:** 2026-12-21, AddressSanitizer, release build with debug assertions.
+  `fuzz_parse` 429k and 480k runs (two 5 minute runs), `fuzz_write` 178k (10 minutes),
+  `fuzz_conform` 35k and 43k, `fuzz_xmp` 2.6M and `fuzz_mpf` 1.2M. All saved artifacts
+  replay without failure.
+- **Found and fixed in this run:**
+  - BMFF: a truncated final `mdat` swallowed boxes appended after it, so the written
+    structure disagreed with the output.
+  - JPEG: a new C2PA store took the box instance number (En) of an orphaned JUMBF
+    continuation packet, which then made the output unparseable.
+  - SVG: a root start tag with a quote left open in its attributes had its
+    `xmlns:c2pa` declaration swallowed and its prefix rebound; the write is now refused.
+  - `fuzz_conform` and `fuzz_write` treated the read-only TIFF handler's refusal as a
+    failure; they now use the writable TIFF handler.
+- **Coverage:** Not measured; run `cargo +nightly fuzz coverage <target>` to see it.
 - **Known Issues:** None
 
 ## Resources

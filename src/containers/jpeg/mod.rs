@@ -1102,7 +1102,24 @@ fn is_insertion_point(seg: &Segment) -> bool {
 
 /// Decide what the output contains and describe how to write it.
 async fn plan<'a>(src: &Structure, io: &mut Io, updates: &'a Updates) -> Result<WritePlan<'a>> {
-    let (ops, groups) = plan_ops(src, updates)?;
+    let mut claimed = vec![false; src.segments().len()];
+    for item in src.items() {
+        for p in item.extents() {
+            claimed[p.segment().index()] = true;
+        }
+    }
+    // A JUMBF packet no item claims (a continuation with no first packet) still
+    // names an En; a new store with that En would adopt it and no longer parse.
+    let mut orphan_en = Vec::new();
+    for (i, seg) in src.segments().iter().enumerate() {
+        if !claimed[i] && seg.name() == Name::Marker(APP11) && seg.range().len() >= 8 {
+            let mut jp = [0u8; 4];
+            if io.read_at(seg.range().offset() + 4, &mut jp).await.is_ok() && jp[..2] == JP {
+                orphan_en.push(u16::from_be_bytes([jp[2], jp[3]]));
+            }
+        }
+    }
+    let (ops, groups) = plan_ops(src, updates, &orphan_en)?;
     let mut b = PlanBuilder::new(src);
     let mut ids = Vec::with_capacity(ops.len());
     for op in ops {
@@ -1146,7 +1163,11 @@ async fn plan<'a>(src: &Structure, io: &mut Io, updates: &'a Updates) -> Result<
 }
 
 /// Decide what the output contains: the ops, and the items made of new ones.
-fn plan_ops<'a>(src: &Structure, updates: &'a Updates) -> Result<(Vec<Op<'a>>, Groups)> {
+fn plan_ops<'a>(
+    src: &Structure,
+    updates: &'a Updates,
+    orphan_en: &[u16],
+) -> Result<(Vec<Op<'a>>, Groups)> {
     let n = src.segments().len();
     let primary_end = src.subassets()[0].segments().end;
     let mut ops: Vec<Op<'a>> = Vec::with_capacity(n + 2);
@@ -1159,7 +1180,7 @@ fn plan_ops<'a>(src: &Structure, updates: &'a Updates) -> Result<(Vec<Op<'a>>, G
     // else (other JUMBF included), which is kept. A new store takes a box instance
     // number (En) that no other JPEG XT box (JUMBF or UUID) uses.
     let mut held: Vec<Option<ItemKind>> = vec![None; n];
-    let mut used_en = Vec::new();
+    let mut used_en: Vec<u64> = orphan_en.iter().map(|en| u64::from(*en)).collect();
     for item in src.items() {
         let kind = item.kind();
         match kind {
@@ -1914,6 +1935,31 @@ mod tests {
         assert_eq!(e.native_id(), Some(1));
         assert_eq!(jumbf_of(&file, &s, e), store);
         assert_eq!(other_jumbf(&file, &s), other);
+    }
+
+    #[test]
+    fn a_new_store_avoids_the_box_instance_of_an_orphaned_continuation() {
+        // Found by fuzzing: a continuation packet (Z=2) with no first packet is
+        // plain data, until a new store with the same En makes it look like one.
+        let body = c2pa_store_of_len(100);
+        let mut orphan = b"JP".to_vec();
+        orphan.extend_from_slice(&XT_EN.to_be_bytes());
+        orphan.extend_from_slice(&2u32.to_be_bytes());
+        orphan.extend_from_slice(&body);
+        let j = sample_jpeg();
+        let mut file = j[..2].to_vec();
+        file.extend(marker(APP11, &orphan));
+        file.extend_from_slice(&j[2..]);
+        assert!(parse(&mut Cursor::new(&file))
+            .unwrap()
+            .item(ItemKind::C2pa)
+            .unwrap()
+            .is_none());
+
+        let store = c2pa_store_of_len(100);
+        let (out, _) = rewrite(handler(), &file, &Updates::new().set_c2pa(store)).unwrap();
+        let s = parse(&mut Cursor::new(&out)).unwrap();
+        assert_eq!(s.require_item(ItemKind::C2pa).unwrap().native_id(), Some(1));
     }
 
     #[test]

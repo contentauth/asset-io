@@ -31,8 +31,17 @@ fuzz_target!(|data: &[u8]| {
             Err(_) => return,
         },
     };
+    // Content detection deliberately selects a read-only TIFF handler.
+    let structure = if structure.container_id() == asset_io::containers::tiff::ID {
+        asset_io::containers::tiff::handler()
+            .parse(&mut src)
+            .expect("a detected TIFF also parses with the writable handler")
+    } else {
+        structure
+    };
 
     let store = asset_io::testing::c2pa_store(&[b"manifest"]);
+    let payload = &data[..data.len().min(4096)];
     let cases = [
         Updates::new(),
         Updates::new().set_xmp(b"<test>fuzz</test>".to_vec()),
@@ -43,10 +52,25 @@ fuzz_target!(|data: &[u8]| {
         Updates::new().set_c2pa(store.clone()).remove_merkle(),
         Updates::new().remove_c2pa(),
         Updates::new().remove_xmp(),
+        Updates::new().set_xmp(payload.to_vec()),
+        Updates::new().set_c2pa(asset_io::testing::c2pa_store(&[payload])),
     ];
     for updates in &cases {
         // Cursor<Vec<u8>> is Read + Write + Seek, as BMFF offset patching needs.
         let mut out = Cursor::new(Vec::new());
-        let _ = structure.write(&mut src, &mut out, updates, &mut NullSink);
+        let Ok(written) = structure.write(&mut src, &mut out, updates, &mut NullSink) else {
+            continue;
+        };
+        assert_eq!(written.total_size(), out.get_ref().len() as u64);
+        out.set_position(0);
+        let reparsed = Structure::parse(&registry, &mut out, Some(structure.media_type()))
+            .expect("the output of an accepted edit parses");
+        assert_eq!(written.segments(), reparsed.segments());
+        if structure.container_id() == asset_io::containers::bmff::ID {
+            assert_eq!(
+                asset_io::containers::bmff::fragment_layout(&written).unwrap(),
+                asset_io::containers::bmff::fragment_layout(&reparsed).unwrap()
+            );
+        }
     }
 });

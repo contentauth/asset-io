@@ -38,6 +38,17 @@ fuzz_target!(|data: &[u8]| {
     // Hierarchical traversal.
     let _ = structure.walk(&mut src, |_| Ok(()));
     if structure.container_id() == asset_io::containers::bmff::ID {
+        let layout = asset_io::containers::bmff::fragment_layout(&structure)
+            .expect("a parsed BMFF structure has a fragment layout");
+        let mut end = layout.prefix().map_or(0, |prefix| prefix.end());
+        for fragment in layout.fragments() {
+            assert_eq!(fragment.range().offset(), end);
+            assert_eq!(fragment.moof().offset(), end);
+            assert!(fragment.moof().end() <= fragment.range().end());
+            assert!(fragment.segments().end <= structure.segments().len());
+            end = fragment.range().end();
+        }
+        assert_eq!(end, structure.total_size());
         if let Ok(tables) = asset_io::containers::bmff::sample_tables(&structure, &mut src) {
             for track in tables.tracks() {
                 for sample in [0, 1, track.sample_count(), u32::MAX] {

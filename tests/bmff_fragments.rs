@@ -301,6 +301,56 @@ fn sidx(version: u8, first: u64, sizes: &[u32]) -> Vec<u8> {
 }
 
 #[test]
+#[ignore = "regenerates committed binary BMFF fragment fuzz seeds"]
+fn regenerate_bmff_fragment_fuzz_seeds() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds");
+    let init = [type_box(b"ftyp"), boxed(b"moov", &boxed(b"mvex", &[]))].concat();
+    let fragment = media_segment(&[]);
+    let mut seeds = vec![
+        ("bmff-fragment-init".to_owned(), init.clone()),
+        ("bmff-fragment-bare".to_owned(), fragment.clone()),
+        (
+            "bmff-fragment-styp".to_owned(),
+            media_segment(&type_box(b"styp")),
+        ),
+    ];
+    for version in [0, 1] {
+        seeds.push((
+            format!("bmff-fragment-sidx-v{version}"),
+            media_segment(&sidx(version, 0, &[fragment.len() as u32])),
+        ));
+        let starts = [init.len() as u64, (init.len() + fragment.len()) as u64];
+        seeds.push((
+            format!("bmff-fragment-mfra-v{version}"),
+            [
+                init.clone(),
+                fragment.clone(),
+                fragment.clone(),
+                random_access(version, &starts),
+            ]
+            .concat(),
+        ));
+        let prefix = type_box(b"styp");
+        let offset = (moof(Some(0), 0, Some((version, 0))).len() + 8) as i32;
+        let header = moof(
+            Some(prefix.len() as u64),
+            offset,
+            Some((version, offset as u64)),
+        );
+        seeds.push((
+            format!("bmff-fragment-absolute-v{version}"),
+            [prefix, header, boxed(b"mdat", b"MEDIA")].concat(),
+        ));
+    }
+    for (name, bytes) in seeds {
+        parse(&bytes);
+        for target in ["fuzz_parse", "fuzz_write", "fuzz_conform"] {
+            std::fs::write(root.join(target).join(&name), &bytes).unwrap();
+        }
+    }
+}
+
+#[test]
 fn indexes_runs_and_auxiliary_offsets_survive_nonuniform_growth_and_shrinkage() {
     for version in [0, 1] {
         for explicit in [false, true] {

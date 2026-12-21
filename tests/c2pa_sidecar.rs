@@ -60,6 +60,20 @@ fn write(source: &[u8], updates: &Updates) -> (Vec<u8>, Structure) {
 }
 
 #[test]
+#[ignore = "regenerates committed binary C2PA sidecar fuzz seeds"]
+fn regenerate_c2pa_sidecar_fuzz_seeds() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds");
+    for (name, bytes) in [
+        ("c2pa-empty-store", c2pa_store(&[])),
+        ("c2pa-manifest-store", c2pa_store(&[b"manifest"])),
+    ] {
+        for target in ["fuzz_parse", "fuzz_write", "fuzz_conform"] {
+            std::fs::write(root.join(target).join(name), &bytes).unwrap();
+        }
+    }
+}
+
+#[test]
 fn aliases_and_conservative_detection() {
     let mut registry = HandlerRegistry::new();
     registry.add_arc(handler());

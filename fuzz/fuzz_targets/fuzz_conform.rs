@@ -31,7 +31,12 @@ fuzz_target!(|data: &[u8]| {
             Err(_) => return,
         },
     };
-    let mut checks = Conformance::new(container_api::handler(&structure).clone())
+    let handler = if structure.container_id() == asset_io::containers::tiff::ID {
+        asset_io::containers::tiff::handler()
+    } else {
+        container_api::handler(&structure).clone()
+    };
+    let mut checks = Conformance::new(handler)
         .c2pa(Some(asset_io::testing::c2pa_store_of_len(200)))
         .mutations(false);
     if structure.container_id() == asset_io::containers::zip::ID {
